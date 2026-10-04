@@ -385,7 +385,13 @@ services:
   # 分布式事务 (profile: tx)
   # ============================================================
   seata:
-    image: seataio/seata-server:latest
+    # 必须钉版本，别用 latest —— 实测（2026-10-04）：
+    #   seataio/seata-server:latest  里装的是 seata-*-1.8.1-SNAPSHOT.jar（1.x 老快照）
+    #   seataio/seata-server:2.0.0   里装的是 seata-*-2.0.0.jar（正式版）
+    # 两个 tag 的 image ID 也不同（latest=sha256:703b5de7f1a65，2.0.0=sha256:0cf5ea82efab）。
+    # latest 与 2.x 客户端跨大版本，且它本身是 SNAPSHOT（内容随时会变、无法复现）。
+    # 拉不动时走镜像源：docker pull mirror.gcr.io/seataio/seata-server:2.0.0 后 tag 回本名。
+    image: seataio/seata-server:2.0.0
     container_name: ds-seata
     profiles: ["tx"]
     ports:
