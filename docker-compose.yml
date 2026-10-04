@@ -209,8 +209,14 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+      # cp-zookeeper 7.6.0 用的 ZooKeeper 3.8.3 默认只放行 srvr 这一条四字命令，
+      # 经典的 `echo ruok | nc` 探活会返回
+      #   "ruok is not executed because it is not in the whitelist."
+      # 于是 healthcheck 永远失败 → kafka 因 depends_on: service_healthy 永远起不来。
+      # 这里改用 srvr（实测在白名单里，且能直接读到版本号），并额外显式放行 ruok。
+      ZOOKEEPER_4LW_COMMANDS_WHITELIST: srvr,ruok
     healthcheck:
-      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep -q imok"]
+      test: ["CMD-SHELL", "echo srvr | nc localhost 2181 | grep -q 'Zookeeper version'"]
       interval: 10s
       timeout: 5s
       retries: 10
