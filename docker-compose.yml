@@ -338,7 +338,10 @@ services:
   # 搜索 (profile: search)
   # ============================================================
   elasticsearch:
-    image: elasticsearch:8
+    # 钉 8.15.3：与 `study/java-study/12-beyond/04-elasticsearch.md` 的实测同源
+    # （那篇正文反复强调「版本号钉死，别用 latest」，且 8.15.3 装的 IK 分词器版本必须一致）。
+    # 堆给 1g 是实测出来的下限：-Xms512m 启动即被 JVM 拒绝，必须 -Xms1g -Xmx1g。
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
     container_name: ds-elasticsearch
     profiles: ["search"]
     ports:
@@ -347,9 +350,11 @@ services:
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
-      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
       TZ: Asia/Shanghai
-    mem_limit: 1.5g
+    # 堆只是 ES 内存的一部分，Lucene 还要堆外内存；原来的 1.5g 是配 512m 堆时定的，
+    # 提到 1g 堆后同步放宽到 2.5g 留余量（正文那次实测没设 mem_limit，无从对照）
+    mem_limit: 2.5g
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
       interval: 10s
@@ -360,7 +365,8 @@ services:
       - ds-es-data:/usr/share/elasticsearch/data
 
   kibana:
-    image: kibana:8
+    # 版本跟 ES 对齐（Kibana 与 ES 大版本必须一致，否则连不上）
+    image: docker.elastic.co/kibana/kibana:8.15.3
     container_name: ds-kibana
     profiles: ["search"]
     depends_on:
