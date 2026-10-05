@@ -1,0 +1,714 @@
+# ============================================================
+# devstack —— 通用 Java 开发中间件栈（项目外独立栈，不隶属于任何项目）
+#
+# 定位：用 Docker 提供 Java 后端常用的「基础设施 / 中间件」，
+#       工具链（JDK / Maven）仍留在本机。
+#
+# ---------- 快速开始（推荐用 Makefile，不必背 profile 组合）----------
+#   make up          启动默认栈（MySQL + Redis），最常用
+#   make up mq       再叠加消息队列
+#   make ps          看状态
+#   make down        停止（保留数据）
+#   make clean       停止并删掉所有数据卷（真·从零开始）
+#   make help        看全部可用命令
+#
+# ---------- 不带 Makefile 的等价命令 ----------
+#   docker compose up -d                    # 默认栈
+#   docker compose --profile mq up -d       # 叠加某组
+#   docker compose --profile mq --profile search up -d   # 叠加多组
+#   docker compose down                     # 停（保留数据）
+#   docker compose down -v                  # 停 + 清数据
+#
+# ---------- profile 分组一览 ----------
+#   （无）  默认      MySQL / Redis
+#   db      数据库    PostgreSQL / MongoDB
+#   nacos   注册中心  Nacos
+#   mq      消息队列  RabbitMQ / Kafka / RocketMQ + 各自的 UI
+#   search  搜索      Elasticsearch / Kibana
+#   tx      事务      Seata
+#   observe 可观测    Prometheus / Grafana
+#   minio   对象存储  MinIO      ┐ 二选一，别同时开
+#   rustfs  对象存储  RustFS     ┘
+#   web     反代      Nginx
+#   admin   管理台    Portainer / Adminer / RedisInsight / mongo-express
+#
+# ---------- 版本策略（重要，别随手改成 latest）----------
+#   1. 应用直连的中间件 → 钉死版本。版本差异会直接反映到项目行为上。
+#      MySQL / PostgreSQL / MongoDB / Redis / RabbitMQ / Kafka /
+#      RocketMQ / Nacos / Seata / Elasticsearch(+Kibana 必须同版本)
+#   2. 纯工具与管理台 → 同样钉版本。tag 与**启动**均已于 2026-10-05 全量实测通过
+#      （22 个镜像 pull + 23 个服务实际起并验证响应）。
+#   3. Elasticsearch 与 Kibana 版本号必须完全一致，否则连不上。
+#
+# ---------- Boot 3 / Boot 4 兼容性（2026-10 查证）----------
+#   本栈服务端同时兼容 Spring Boot 3 与 Boot 4 项目，无需拆成两套。
+#   原因：Boot 3↔4 的差异在「客户端库版本」（由各项目自己的依赖管理决定），
+#   而这里是服务端。两种项目各自用对应客户端连同一个服务端即可：
+#     Boot 3（SCA 2022/2023）→ nacos-client 2.x  → 连 Nacos 3.2.4 ✅
+#     Boot 4（SCA 2025）    → nacos-client 3.x  → 连 Nacos 3.2.4 ✅
+#     Boot 3                → seata 2.0.0 客户端 → 连 Seata 2.0.0 ✅
+#     Boot 4                → seata 2.5.0 客户端 → 连 Seata 2.0.0 ✅（实测握手成功）
+#   依据：Nacos 官方升级手册「3.x 服务端 × 客户端兼容性」矩阵。
+#   ⚠️ 唯一例外：若某个 Boot 3.0/3.1 老项目还锁在 seata 1.x 客户端，
+#      2.0.0 服务端的兼容性官方说法不一致。把该项目的客户端升到 2.x 即可；
+#      实在升不动就单独再起一个 1.x 的 Seata 服务端（用 profile 隔离）。
+#   ⚠️ 另：Nacos 3.2 服务端已不兼容 nacos-client 1.x（Boot 2 时代），
+#      本栈面向 Boot 3+，不受影响。
+#
+# ---------- 其它约定 ----------
+#   - 密码等敏感配置在 .env（已 gitignore），.env.example 是模板，需复制成 .env。
+#   - 端口全局固定；本机访问用 localhost，容器间用服务名互访。
+#   - 不设 restart 策略（默认 no）：Docker Desktop 重启后不自动拉起，按需 make up。
+#   - mem_limit 是「防单个服务吃满内存」的上限，不是保证值，按本机内存调。
+#   - 与项目内的 docker-compose.dev.yml 可能抢 3306/6379，用本栈前先停那个。
+# ============================================================
+
+name: devstack
+
+# ---------- 公共默认值（YAML anchor，避免每个服务重复写）----------
+x-env: &common-env
+  TZ: Asia/Shanghai
+
+# 日志轮转：防止 json 日志无限增长撑爆磁盘（默认无限制很容易出事）
+x-logging: &common-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # ============================================================
+  # 默认栈：关系型数据库 + 缓存（不带 profile，`make up` 即启动）
+  # ============================================================
+
+  mysql:
+    image: mysql:8.4
+    container_name: ds-mysql
+    logging: *common-logging
+    ports:
+      - "3306:3306"
+    environment:
+      <<: *common-env
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+      - --explicit_defaults_for_timestamp=true
+      - --lower_case_table_names=1
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+    volumes:
+      - ds-mysql-data:/var/lib/mysql
+
+  redis:
+    image: redis:7
+    container_name: ds-redis
+    logging: *common-logging
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    volumes:
+      - ds-redis-data:/data
+
+  # ============================================================
+  # 其它数据库 (profile: db)
+  # ============================================================
+
+  postgres:
+    image: postgres:17
+    container_name: ds-postgres
+    logging: *common-logging
+    profiles: ["db"]
+    ports:
+      - "5432:5432"
+    environment:
+      <<: *common-env
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+    volumes:
+      - ds-postgres-data:/var/lib/postgresql/data
+
+  mongodb:
+    image: mongo:8
+    container_name: ds-mongodb
+    logging: *common-logging
+    profiles: ["db"]
+    ports:
+      - "27017:27017"
+    environment:
+      <<: *common-env
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?请在 .env 中设置 MONGO_ROOT_PASSWORD}
+    mem_limit: 1.5g
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    volumes:
+      - ds-mongo-data:/data/db
+      - ds-mongo-configdb:/data/configdb
+
+  # ============================================================
+  # 配置 / 注册中心 (profile: nacos)
+  # 控制台 http://localhost:${NACOS_PORT}/nacos
+  # ============================================================
+
+  nacos:
+    # ✅ 已实测。Nacos 3.x 强制要求鉴权配置，缺了启动即 exit 255。
+    # 注意 3.2+ 服务端已不兼容 nacos-client 1.x，但 Boot 3+ 用的是 2.x/3.x，不受影响。
+    image: nacos/nacos-server:v3.2.4
+    container_name: ds-nacos
+    logging: *common-logging
+    profiles: ["nacos"]
+    ports:
+      - "${NACOS_PORT:-8848}:8848"
+      - "${NACOS_GRPC_PORT:-9848}:9848"   # 2.x/3.x 客户端 gRPC
+    environment:
+      <<: *common-env
+      MODE: standalone
+      PREFER_HOST_MODE: hostname
+      JVM_XMS: 256m
+      JVM_XMX: 256m
+      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:?请在 .env 中设置 NACOS_AUTH_TOKEN}
+      NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:-serverIdentity}
+      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-security}
+    mem_limit: 1g
+    #探活用9848(gRPC 端口，容器内自带 bash，用 /dev/tcp 判端口通不通)。
+    # 不用 8848 的 HTTP：Nacos 3.x 控制台需鉴权，未登录会返回 302/401，
+    # 拿 HTTP 状态码当健康判据不可靠。
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/9848' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s   # 3.x 启动较慢（Spring Boot 初始化），给足时间
+    volumes:
+      - ds-nacos-data:/home/nacos/data
+
+  # ============================================================
+  # 消息队列 (profile: mq)
+  #
+  # ⚠️ RocketMQ 的 command 必须用官方约定的关键字（nameserver / broker），
+  #    **不能写成 `sh mqbroker`**。镜像的 ENTRYPOINT 是 ./docker-entrypoint.sh，
+  #    它按第一个参数分派：
+  #      $1 == nameserver|broker|controller  → exec 对应的 mq* 脚本
+  #      其它                                  → exec "$@"（原样执行你给的东西）
+  #    传 `sh mqbroker ...` 会落到 else 分支，绕过官方的配置加载路径，
+  #    症状是 broker 启动即exit 255，日志末尾是
+  #    `NullPointerException at ScheduleMessageService.configFilePath`。
+  #    （踩过，排查了很久才定位到是 entrypoint 分派问题，不是配置文件写错。）
+  # ============================================================
+
+  rabbitmq:
+    # ✅ 已实测。4.x 起 tag 是 `4-management`（不再有 -alpine 变体）
+    image: rabbitmq:4-management
+    container_name: ds-rabbitmq
+    logging: *common-logging
+    profiles: ["mq"]
+    ports:
+      - "5672:5672"      # AMQP
+      - "15672:15672"    # 管理台 http://localhost:15672
+    environment:
+      <<: *common-env
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?请在 .env 中设置 RABBITMQ_DEFAULT_PASS}
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s   # 4.x 启动比 3.x 慢（要等 Erlang VM + 插件加载）
+    volumes:
+      - ds-rabbitmq-data:/var/lib/rabbitmq
+
+  kafka:
+    # ✅ 已实测。4.x 只支持 KRaft（ZooKeeper 已在 4.0 彻底移除），换 KRAFT 必须换镜像：
+    #    Confluent 的 cp-kafka 最高只到 7.6（内含 Kafka 3.6，仍是 ZK 模式）。
+    #
+    # ⚠️ 四个容易踩的点（本机实测踩过）：
+    #  1) KAFKA_CONTROLLER_QUORUM_VOTERS 里的主机名必须是**容器服务名**（kafka），
+    #     写 localhost 会让 Raft 卡在 ProspectiveState 选不出 leader，
+    #     症状是 broker 起来了但建 topic / listNodes 全部 TimeoutException。
+    #  2) KAFKA_ADVERTISED_LISTENERS 要**同时**给出内网（kafka:29092，给 kafka-ui 连）
+    #     和宿主机（localhost:9092，给宿主机上的 Java 应用连）两个名字。
+    #  3) KAFKA_LISTENERS 里 CONTROLLER(9093) 与 PLAINTEXT(9092) 都要有，缺一个选不了主。
+    #  4) KAFKA_CLUSTER_ID 必须**显式写死**：不写时镜像每次启动临时 random-uuid 一个，
+    #     首次没问题，但只要卷里已有 meta.properties，下次重启就报
+    #     Invalid cluster.id in: /var/lib/kafka/data/meta.properties 并退出(1)
+    #     —— 表现是「第一次能起，之后再也起不来」。写死后 format 幂等。
+    image: apache/kafka:4.3.1
+    container_name: ds-kafka
+    logging: *common-logging
+    profiles: ["mq"]
+    ports:
+      - "9092:9092"
+    environment:
+      <<: *common-env
+      KAFKA_NODE_ID: 1
+      KAFKA_CLUSTER_ID: V_DYOrelTW-B2arHvNvKbw
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # 数据目录必须与 image 里的 log.dirs 一致，否则 KRaft 找不到已格式化的元数据
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # 镜像默认堆 1g；显式压到 512m 适配 mem_limit
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+    mem_limit: 1.5g
+    # 镜像还自带 VOLUME /etc/kafka/secrets 与 /mnt/shared/config，
+    # compose 里不显式处理的话 docker 会为每个容器自动建**匿名卷**
+    #（64 位 hash 名，容器删了卷还在，很难认）。本地开发这两个目录用不到，
+    # 用 tmpfs 挂掉：不产生持久卷、重启即清。
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+    volumes:
+      - ds-kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 40s
+
+  kafka-ui:
+    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v0.7.2
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: ds-kafka-ui
+    logging: *common-logging
+    profiles: ["mq"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "${KAFKA_UI_PORT:-8899}:8080"
+    environment:
+      <<: *common-env
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    mem_limit: 512m
+
+  rocketmq-namesrv:
+    # ✅ tag 已实测可拉（2026-10-05）
+    image: apache/rocketmq:5.3.2
+    container_name: ds-rocketmq-namesrv
+    logging: *common-logging
+    profiles: ["mq"]
+    ports:
+      - "${ROCKETMQ_NAMESRV_PORT:-9876}:9876"
+    command: ["nameserver"]   # 官方 entrypoint(docker-entrypoint.sh) 识别 nameserver/nameserver 后 exec ./mqnamesrv
+    environment:
+      <<: *common-env
+      # 镜像默认堆较大，压到 256m 适配 mem_limit
+      JAVA_OPT_EXT: "-server -Xms256m -Xmx256m -Xmn128m"
+    mem_limit: 512m
+    healthcheck:
+      # 探活用本机 9876 端口通不通。不用 `ps -ef | grep mqnamesrv`——精简镜像里
+      # 可能没有 ps，且 grep 匹配自身会误判。/dev/tcp 是 bash 特性，
+      # 该镜像有 /usr/bin/bash 但没有 nc，所以显式用 bash -c 调用。
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/9876' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.3.2
+    container_name: ds-rocketmq-broker
+    logging: *common-logging
+    profiles: ["mq"]
+    depends_on:
+      rocketmq-namesrv:
+        condition: service_healthy
+    ports:
+      - "${ROCKETMQ_BROKER_PORT:-10911}:10911"
+      - "10909:10909"
+      - "10912:10912"
+    command: ["broker", "-n", "rocketmq-namesrv:9876", "-c", "/home/rocketmq/conf/broker.conf"]
+    environment:
+      <<: *common-env
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      JAVA_OPT_EXT: "-server -Xms512m -Xmx512m -Xmn256m"
+    mem_limit: 1g
+    # 探活用 namesrv 的 TCP 端口通不通，比 ps|grep 稳（ps 在精简镜像里可能没有）
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/rocketmq-namesrv/9876' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 40s
+    # ⚠️ 故意**不挂store 卷**。踩过的坑：一旦挂上/home/rocketmq/store，
+    #    broker 必定 exit 255，日志末尾是
+    #      NullPointerException at ScheduleMessageService.configFilePath
+    #      at ConfigManager.persist → BrokerController.shutdownBasicService
+    #    用 docker run 做过二分定位（唯一变量=挂不挂 store 卷）：
+    #      挂 store 卷  → 必崩，**且与broker.conf 内容无关**
+    #        （连镜像自带的纯 6 项配置、零自定义也一样崩）
+    #      不挂 store 卷 → boot success，且能正常注册到 namesrv
+    #    即「挂载点存在 ≠ 配置已声明」不成立，这个版本的 RocketMQ 在
+    #    store 目录被 volume 挂载后初始化异常。本地开发数据留在容器可写层即可，
+    #    `make down` 后就没了，要重来再起——本地调试本来也不需要持久化。
+    #    若确实需要持久化，先别挂这个卷，另行验证后再加。
+    volumes:
+      - ./rocketmq/broker.conf:/home/rocketmq/conf/broker.conf:ro
+
+  rocketmq-dashboard:
+    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release rocketmq-dashboard-2.1.0
+    # ⚠️ 容器内实际监听 **8082**，不是镜像 EXPOSE 的 8080（实测：日志
+    #    `Tomcat started on port 8082 (http)`，容器内 curl 8080 返回 000）。
+    #    所以宿主机 8082 要映射到**容器 8082**，写成 :8080 会 404/连不上。
+    #
+    # ⚠️ 该镜像**自带 `VOLUME /tmp`** 声明。compose 里若不显式处理，
+    #    docker 会为每个容器自动建一个**匿名卷**（64 位 hash 名），
+    #    容器删了卷还在，`docker volume ls` 里全是 hash 很难认。
+    #    下面用 tmpfs 挂掉 /tmp：tmpfs 不产生持久卷、重启即清，
+    #    正适合 dashboard 这种纯临时文件（Tomcat work 目录）的场景。
+    image: apacherocketmq/rocketmq-dashboard:2.1.0
+    container_name: ds-rocketmq-dashboard
+    logging: *common-logging
+    profiles: ["mq"]
+    # 显式用 tmpfs 覆盖镜像的 VOLUME /tmp，避免生成匿名卷
+    tmpfs:
+      - /tmp
+    depends_on:
+      - rocketmq-namesrv
+    ports:
+      - "${ROCKETMQ_DASHBOARD_PORT:-8082}:8082"   # 容器内是 8082，不是 EXPOSE 的 8080
+    environment:
+      <<: *common-env
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      JAVA_OPTS: "-Xms256m -Xmx256m"   # 默认堆偏大，压一下适配 mem_limit
+    mem_limit: 512m
+
+  # ============================================================
+  # 搜索 (profile: search)
+  # ES 与 Kibana 版本号必须完全一致，否则连不上
+  # ============================================================
+
+  elasticsearch:
+    # ✅ 已实测。钉 8.15.3：与 study/java-study 12-beyond/04 笔记同源。
+    # 堆给 1g 是实测下限（-Xms512m 启动即被 JVM 拒绝），必须 -Xms1g -Xmx1g。
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    container_name: ds-elasticsearch
+    logging: *common-logging
+    profiles: ["search"]
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    environment:
+      <<: *common-env
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    # 堆只是 ES 内存的一部分，Lucene 还要堆外内存，2.5g 留余量
+    mem_limit: 2.5g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 60s
+    volumes:
+      - ds-es-data:/usr/share/elasticsearch/data
+
+  kibana:
+    # ✅ 已实测。版本必须与 ES 一致
+    image: docker.elastic.co/kibana/kibana:8.15.3
+    container_name: ds-kibana
+    logging: *common-logging
+    profiles: ["search"]
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    ports:
+      - "5601:5601"
+    environment:
+      <<: *common-env
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      XPACK_SECURITY_ENABLED: "false"
+    mem_limit: 1g
+
+  # ============================================================
+  # 分布式事务 (profile: tx)
+  # ============================================================
+
+  seata:
+    # ✅ 已实测。必须钉版本，别用 latest：
+    #   seataio/seata-server:latest 里装的是 seata-*-1.8.1-SNAPSHOT.jar（1.x 老快照），
+    #   与 2.x 客户端跨大版本，且它本身是 SNAPSHOT（内容随时变、无法复现）。
+    #   2.0.0 里装的是 seata-*-2.0.0.jar（正式版）。两个 tag 的 image ID 也不同。
+    #   拉不动时走镜像源：docker pull mirror.gcr.io/seataio/seata-server:2.0.0
+    #   再 docker tag 成 seataio/seata-server:2.0.0。
+    # ⚠️ 关于「客户端为什么是 2.5.0」：2.5.0 是 Spring Cloud Alibaba 2025.1.0.0 的
+    #   dependencyManagement 钉的值，与 Boot 4.1.1 配套；服务端只有 2.0.0 可拉。
+    #   两者同属 2.x，RPC 协议兼容（实测 client 2.5.0 ↔ server 2.0.0 握手成功）。
+    #
+    # ⚠️ 两个端口别搞混（实测踩过）：
+    #   8091 = **Netty RPC**，给客户端连，用 HTTP 协议请求它会报
+    #          `Decode frame error, cause: Adjusted frame length exceeds 8388608`
+    #          ——那是协议帧解析失败，**不是服务故障**，别误判成启动失败。
+    #   7091 = 控制台(HTTP)，容器内 localhost:7091 可直接访问；
+    #          想从浏览器访问可临时加端口映射 "7091:7091"。
+    image: seataio/seata-server:2.0.0
+    container_name: ds-seata
+    logging: *common-logging
+    profiles: ["tx"]
+    ports:
+      - "${SEATA_PORT:-8091}:8091"     # Netty RPC，客户端连这个
+    environment:
+      <<: *common-env
+      SEATA_PORT: 8091
+      # 压堆，默认 1g 对本地开发太重
+      SEATA_JVM_XMS: 256m
+      SEATA_JVM_XMX: 256m
+    mem_limit: 768m
+    # 探活用控制台 7091 的 HTTP 口；不能用 8091（那是 Netty 协议，非 HTTP）
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:7091/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 40s
+    volumes:
+      - ds-seata-data:/seata-server/data
+
+  # ============================================================
+  # 可观测性 (profile: observe)
+  # ============================================================
+
+  prometheus:
+    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v3.15.0
+    image: prom/prometheus:v3.15.0
+    container_name: ds-prometheus
+    logging: *common-logging
+    profiles: ["observe"]
+    ports:
+      - "${PROMETHEUS_PORT:-9099}:9090"
+    mem_limit: 512m
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ds-prometheus-data:/prometheus
+
+  grafana:
+    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v13.2.3（去掉 v 前缀）
+    image: grafana/grafana:13.2.3
+    container_name: ds-grafana
+    logging: *common-logging
+    profiles: ["observe"]
+    depends_on:
+      - prometheus
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    environment:
+      <<: *common-env
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?请在 .env 中设置 GRAFANA_ADMIN_PASSWORD}
+    mem_limit: 512m
+    volumes:
+      - ds-grafana-data:/var/lib/grafana
+
+  # ============================================================
+  # 对象存储 (S3 兼容) —— MinIO 与 RustFS 二选一，各自一个 profile
+  # ============================================================
+
+  minio:
+    # ✅ tag 已实测可拉（2026-10-05）。官方 minio/minio 已下架（拉取报 403），社区版托管在 pgsty/minio。
+    #    保留官方 entrypoint + MINIO_* 变量 + /data 与 /minio/health/live。
+    #    tag 取自本机镜像 label（RELEASE.2026-08-04T00-00-00Z）
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    container_name: ds-minio
+    logging: *common-logging
+    profiles: ["minio"]
+    ports:
+      - "${MINIO_API_PORT:-9090}:9000"         # S3 API
+      - "${MINIO_CONSOLE_PORT:-9091}:9001"     # Web 控制台
+    environment:
+      <<: *common-env
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      # MinIO 要求密码 ≥ 8 位
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?请在 .env 中设置 MINIO_ROOT_PASSWORD（≥8位）}
+    command: server /data --console-address ":9001"
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - ds-minio-data:/data
+
+  rustfs:
+    # ✅ 已实测。tag 取自本机镜像 label（version=v1.0.1）。
+    #    注意 Docker Hub 的 tag 名**不带 v 前缀**，是 `1.0.1` 而非 `v1.0.1`
+    #    （踩过：写 v1.0.1 会报 not found，label 里的 v 只是版本号写法）。
+    # 宿主机 9000 被 Portainer 占用，故用 19000/19001；容器内仍是 9000/9001
+    image: rustfs/rustfs:1.0.1
+    container_name: ds-rustfs
+    logging: *common-logging
+    profiles: ["rustfs"]
+    ports:
+      - "${RUSTFS_API_PORT:-19000}:9000"       # S3 API
+      - "${RUSTFS_CONSOLE_PORT:-19001}:9001"   # Web 控制台
+    environment:
+      <<: *common-env
+      RUSTFS_ROOT_USER: ${RUSTFS_ROOT_USER:?请在 .env 中设置 RUSTFS_ROOT_USER}
+      RUSTFS_ROOT_PASSWORD: ${RUSTFS_ROOT_PASSWORD:?请在 .env 中设置 RUSTFS_ROOT_PASSWORD}
+    mem_limit: 1g
+    volumes:
+      - ds-rustfs-data:/data
+      - ds-rustfs-logs:/logs
+
+  # ============================================================
+  # 反向代理 / 静态服务 (profile: web)
+  # 配置与静态文件用 bind mount，改完 docker compose restart nginx
+  # ============================================================
+
+  nginx:
+    # ✅ tag 已实测可拉（2026-10-05），取自本机镜像 NGINX_VERSION（1.31.6）
+    image: nginx:1.31.6
+    container_name: ds-nginx
+    logging: *common-logging
+    profiles: ["web"]
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    mem_limit: 256m
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro   # 站点配置
+      - ./nginx/html:/usr/share/nginx/html:ro # 静态页面根目录
+    healthcheck:
+      test: ["CMD-SHELL", "nginx -t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ============================================================
+  # 管理台 (profile: admin)
+  # ============================================================
+
+  portainer:
+    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release 2.45.1
+        # 注意：挂载 docker.sock 等于把宿主机 root 权限交给容器，仅本机开发用
+    image: portainer/portainer-ce:2.45.1
+    container_name: ds-portainer
+    logging: *common-logging
+    profiles: ["admin"]
+    ports:
+      - "${PORTAINER_PORT:-9000}:9000"
+      - "9443:9443"
+    mem_limit: 512m
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ds-portainer-data:/data
+
+  adminer:
+    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v6.1.1
+        # 通用 Web 数据库客户端，支持 MySQL / PostgreSQL 等；
+    # 连接信息在页面填（主机填服务名 mysql / postgres，或 localhost）
+    image: adminer:6.1.1
+    container_name: ds-adminer
+    logging: *common-logging
+    profiles: ["admin"]
+    ports:
+      - "${ADMINER_PORT:-8090}:8080"
+    mem_limit: 256m
+
+  redisinsight:
+    # ✅ tag 已实测可拉（2026-10-05）。**仓库名是 redis/redisinsight**——
+    #   踩过：官方镜像已迁到 redis 组织下，写成 redisinsight/redisinsight 会报
+    #   `pull access denied ... repository does not exist`（不是 tag 问题，是仓库名问题）。
+    #   版本保持 latest：上游 GitHub 仓库改名，releases API 取不到版本号；
+    #   纯管理台，版本漂移不影响项目行为。
+    #   要钉版：https://hub.docker.com/r/redis/redisinsight/tags
+    image: redis/redisinsight:latest
+    container_name: ds-redisinsight
+    logging: *common-logging
+    profiles: ["admin"]
+    ports:
+      - "${REDIS_INSIGHT_PORT:-5540}:5540"
+    mem_limit: 512m
+    volumes:
+      - ds-redisinsight-data:/db
+
+  mongo-express:
+    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v1.0.2（上游最新是 rc-4，不取预发布）
+        # 归在 db 组而不是 admin 组：它 depends_on mongodb，而 mongodb 在 db 组。
+    # compose 不会因为本服务横跨多组就自动激活依赖所在组 —— 踩过：
+    # 写 profiles:["admin","db"] 后，只开 admin 仍报
+    #   `mongo-express depends on undefined service "mongodb"`。
+    # 所以「谁依赖谁就放同一组」，让每个 profile 自身可独立启动。
+    image: mongo-express:1.0.2
+    container_name: ds-mongo-express
+    logging: *common-logging
+    profiles: ["db"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    ports:
+      - "${MONGO_EXPRESS_PORT:-8081}:8081"   # 镜像 EXPOSE 8081，实测确认
+    environment:
+      <<: *common-env
+      ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_ROOT_USER:-root}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_ROOT_PASSWORD:?请在 .env 中设置 MONGO_ROOT_PASSWORD}
+      ME_CONFIG_MONGODB_URL: mongodb://${MONGO_ROOT_USER:-root}:${MONGO_ROOT_PASSWORD}@mongodb:27017/
+      ME_CONFIG_BASICAUTH: "false"
+    mem_limit: 256m
+
+volumes:
+  # 默认栈
+  ds-mysql-data:
+  ds-redis-data:
+  # db
+  ds-postgres-data:
+  ds-mongo-data:
+  ds-mongo-configdb:
+  # nacos
+  ds-nacos-data:
+  # mq
+  ds-rabbitmq-data:
+  ds-kafka-data:
+  # search
+  ds-es-data:
+  # observe
+  ds-prometheus-data:
+  ds-grafana-data:
+  # 对象存储（二选一，按需用 make clean 收拾）
+  ds-minio-data:
+  ds-rustfs-data:
+  ds-rustfs-logs:
+  # tx
+  ds-seata-data:
+  # admin
+  ds-redisinsight-data:
+  ds-portainer-data:

@@ -1,2 +1,20 @@
-# 忽略含密码的本地环境配置，防止误提交
+# 含密码的本地环境配置，防止误提交
 .env
+
+# 本地环境变量备份（可能含明文密码）
+.env.bak-*
+
+# 旧版编排文件的历史备份 / 迁移留档
+docker-compose.yml.bak-*
+docker-compose.yml.migrated-to-*
+
+# macOS
+# 注意：.DS_Store 之前已被 git 跟踪，光靠这里忽略不掉，
+# 需要 `git rm --cached` 取消跟踪（已在新提交里处理）。
+.DS_Store
+**/.DS_Store
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
