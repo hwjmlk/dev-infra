@@ -1,10 +1,7 @@
 # devstack Makefile —— 封装常用操作，免背 profile 组合
 # shellcheck shell=sh disable=SC2034
-# ↑ 这行是给 pi-lens 检查器看的 shellcheck 指令，对 make 是普通注释。
 #
-# ⚠ 配方里的 for 循环不要写 @ 前缀：lens 内置 shellcheck 0.12 解析 Makefile 时
-#   把 "@for" 当普通命令名，for 不被识别为关键字 → SC1089 误报；
-#   去掉 @ 即可（代价：make 执行时回显该行，无功能影响）。
+# 配方里的 for 循环不写 @ 前缀：避免 shellcheck 解析 Makefile 时报 SC1089 误报。
 # 常用：
 #   make up          启动默认栈（MySQL + Redis）
 #   make up mq       叠加消息队列
@@ -13,10 +10,6 @@
 #   make ps          查看状态
 #   make logs mysql  跟踪某个服务日志
 #   make help        看全部命令
-#
-# 关于「服务名参数」：`make logs mysql` 里的 mysql 是**位置参数**，
-# 靠 MAKECMDGOALS 取第 2 个词（见下方 SERVICES 赋值），不要写成 S=mysql。
-# 这样 `make logs mysql` 和 `make help logs mysql` 都能用。
 
 COMPOSE := docker compose -f compose.yaml
 .DEFAULT_GOAL := help
@@ -24,23 +17,8 @@ COMPOSE := docker compose -f compose.yaml
 # 分组名白名单
 KNOWN := db nacos mq search tx observe minio rustfs web admin
 
-# 【设计说明】参数一律用 make 变量传，**不用位置参数**（`make logs mysql`）。
-# 踩过的坑（macOS 自带 GNU make 3.81）：
-#  1) `filter-out up` 取词 → `make down` 生成 `--profile down`，把命令词当分组。
-#  2) 白名单 `filter-out $(KNOWN)` → down/pull/logs 这些命令名不在白名单里，全被当分组。
-#  3) `$(wordlist 2,...)` → **3.81 的 wordlist 要3 个参数**，只给 2 个直接报
-#     `insufficient number of arguments (2) to function 'wordlist'`，整个 Makefile 瘫掉。
-#  4) 加pattern 规则 `%:` / `%::` 消化多余词 → **抢在真实目标前面**，
-#     结果 `make down` / `make status` 全都不执行。
-# 结论：位置参数在 3.81 上坑太多，**老老实实用 `P=` / `S=` 变量**。
-#
-# 用法：
-#   make up P="mq search"     叠加多个分组
-#   make logs S=mysql         跟踪 mysql 日志
-#   make restart S=redis      重启 redis
-#
-# P 和 S 都是**命令行变量**（make up P=mq 这种写法），
-# 这里只做保护：未传时为空，for 循环自然不执行。
+# 参数一律用命令行变量 P（分组）/ S（服务名）传，不用位置参数：
+# 在 GNU make 3.81 上位置参数与 filter-out/wordlist/pattern 规则组合坑多，实测放弃。
 PROFILES := $(foreach p,$(P),--profile $(p))
 # 服务名：未传时为空，由 logs/restart 的守卫给出用法提示
 SVC := $(S)
@@ -104,10 +82,7 @@ clean: ## 停止并删除所有数据卷(不可逆)
 status: ## 查看所有(含未启动 profile)服务状态
 	$(COMPOSE) ps -a
 
-# 注意：目标名刻意叫 status 而不是 ps —— **ps 是 GNU make 的内置特殊变量**
-#（子目录列表，取值形如 SOURCES/VPATH），在macOS 自带 make 3.81 上
-# 用 `$(MAKE) ps` 递归调用会引发异常（实测无限递归刷屏）。
-# 这里保留 `ps` 作为别名，纯转发到 status，不再用 make 递归。
+# 目标名用 status：ps 是 GNU make 内置特殊变量，`$(MAKE) ps` 递归调用会异常；ps 仅作别名。
 ps: status ## 同status（别名）
 
 logs: ## 跟踪日志: make logs mysql
