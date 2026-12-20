@@ -21,3 +21,4 @@ docker-compose.yml.migrated-to-*
 
 # 工具缓存
 .rumdl_cache/
+.openidea/

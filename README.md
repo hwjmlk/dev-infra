@@ -19,10 +19,10 @@ make help               # 看全部命令
 
 | 分组 | 服务 | 启动命令 |
 | ---- | ---- | -------- |
-| 默认 | MySQL 8.4 / Redis 7 | `make up` |
-| `db` | PostgreSQL 17 / MongoDB 8 / mongo-express | `make up P="db"` |
+| 默认 | MySQL 8.4 / Redis 7.4 | `make up` |
+| `db` | PostgreSQL 17.6 / MongoDB 8.3 / mongo-express | `make up P="db"` |
 | `nacos` | Nacos 3.2.4 | `make up P="nacos"` |
-| `mq` | RabbitMQ 4 / Kafka 4.3.1 / RocketMQ 5.3.2 + UI | `make up P="mq"` |
+| `mq` | RabbitMQ 4.4 / Kafka 4.3.1 / RocketMQ 5.3.2 + UI | `make up P="mq"` |
 | `search` | Elasticsearch 8.15.3 / Kibana 8.15.3 | `make up P="search"` |
 | `tx` | Seata 2.0.0 | `make up P="tx"` |
 | `observe` | Prometheus / Grafana | `make up P="observe"` |
@@ -80,7 +80,7 @@ make pull               # 拉取镜像
 make down               # 停止（保留数据）
 make clean              # 停止 + 删除所有数据卷（不可逆，会二次确认）
 make config             # 展开最终配置，排查变量插值
-make validate           # 校验配置语法（必填变量由 compose 的 :? 把关）
+make validate           # 校验配置语法 + 弱密码检测
 ```
 
 ## 约定
@@ -133,6 +133,7 @@ Boot 3↔4 的差异在**客户端库版本**（由各项目自己的依赖管�
 ### 版本策略
 
 - **应用直连的中间件钉死版本**：MySQL / PostgreSQL / MongoDB / Redis / RabbitMQ / Kafka / RocketMQ / Nacos / Seata / Elasticsearch。版本差异会直接反映到项目行为。
+  - 钉法统一到 **minor**（如 `redis:7.4`、`postgres:17.6`），不用裸 major tag（`redis:7` 会随 minor 漂移）；纯管理台（如 RedisInsight）可 latest。
 - **Elasticsearch 与 Kibana 版本号必须完全一致**，否则连不上。
 - **不要用 `latest`**。尤其 `seataio/seata-server:latest` 里装的是 1.8.1-SNAPSHOT（1.x 老快照），与 2.x 客户端跨大版本。
 

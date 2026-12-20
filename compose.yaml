@@ -48,7 +48,8 @@ services:
       - --lower_case_table_names=1
     mem_limit: 1g
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD}"]
+      # TCP 探活，与 rocketmq/nacos 同款写法；不用 mysqladmin -p密码（容器内 ps 可见密码）
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/3306' || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -57,7 +58,7 @@ services:
       - ds-mysql-data:/var/lib/mysql
 
   redis:
-    image: redis:7
+    image: redis:7.4
     container_name: ds-redis
     logging: *common-logging
     ports:
@@ -70,6 +71,8 @@ services:
       timeout: 3s
       retries: 10
       start_period: 5s
+    environment:
+      TZ: Asia/Shanghai
     volumes:
       - ds-redis-data:/data
 
@@ -78,7 +81,7 @@ services:
   # ============================================================
 
   postgres:
-    image: postgres:17
+    image: postgres:17.6
     container_name: ds-postgres
     logging: *common-logging
     profiles: ["db"]
@@ -99,7 +102,7 @@ services:
       - ds-postgres-data:/var/lib/postgresql/data
 
   mongodb:
-    image: mongo:8
+    image: mongo:8.3
     container_name: ds-mongodb
     logging: *common-logging
     profiles: ["db"]
@@ -173,7 +176,7 @@ services:
 
   rabbitmq:
     # ✅ 已实测。4.x 起 tag 是 `4-management`（不再有 -alpine 变体）
-    image: rabbitmq:4-management
+    image: rabbitmq:4.4-management
     container_name: ds-rabbitmq
     logging: *common-logging
     profiles: ["mq"]
@@ -465,6 +468,8 @@ services:
     ports:
       - "${PROMETHEUS_PORT:-9099}:9090"
     mem_limit: 512m
+    environment:
+      TZ: Asia/Shanghai
     volumes:
       - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ds-prometheus-data:/prometheus
@@ -535,6 +540,13 @@ services:
       RUSTFS_ROOT_USER: ${RUSTFS_ROOT_USER:?请在 .env 中设置 RUSTFS_ROOT_USER}
       RUSTFS_ROOT_PASSWORD: ${RUSTFS_ROOT_PASSWORD:?请在 .env 中设置 RUSTFS_ROOT_PASSWORD}
     mem_limit: 1g
+    # 探活端点与 MinIO 同风格（/health/live），镜像内置 curl 可直接用
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
     volumes:
       - ds-rustfs-data:/data
       - ds-rustfs-logs:/logs
@@ -553,6 +565,8 @@ services:
     ports:
       - "${NGINX_PORT:-8080}:80"
     mem_limit: 256m
+    environment:
+      TZ: Asia/Shanghai
     volumes:
       - ./config/nginx/conf.d:/etc/nginx/conf.d:ro   # 站点配置
       - ./config/nginx/html:/usr/share/nginx/html:ro # 静态页面根目录
@@ -577,6 +591,8 @@ services:
       - "${PORTAINER_PORT:-9000}:9000"
       - "9443:9443"
     mem_limit: 512m
+    environment:
+      TZ: Asia/Shanghai
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ds-portainer-data:/data
@@ -592,6 +608,8 @@ services:
     ports:
       - "${ADMINER_PORT:-8090}:8080"
     mem_limit: 256m
+    environment:
+      TZ: Asia/Shanghai
 
   redisinsight:
     # ✅ tag 已实测可拉（2026-10-05）。**仓库名是 redis/redisinsight**——
@@ -607,6 +625,8 @@ services:
     ports:
       - "${REDIS_INSIGHT_PORT:-5540}:5540"
     mem_limit: 512m
+    environment:
+      TZ: Asia/Shanghai
     volumes:
       - ds-redisinsight-data:/db
 
