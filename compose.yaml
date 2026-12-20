@@ -1,7 +1,7 @@
 # ============================================================
 # devstack —— 通用 Java 开发中间件栈
 #
-# 定位：macOS 本机开发用（Docker Desktop / OrbStack），非 CI / 生产；
+# 定位：macOS 本机开发用（Kiri / Docker Desktop），非 CI / 生产；
 #       工具链（JDK/Maven）在本机，容器只跑中间件。
 #
 # 用法：cp .env.example .env 填密码（标 :? 的变量必填，缺了启动即报错）。

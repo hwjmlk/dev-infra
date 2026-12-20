@@ -169,7 +169,7 @@ elasticsearch  集群 green、版本 8.15.3                 kibana     / -> 302
 rocketmq   broker 注册到 namesrv 成功rocketmq-dashboard / -> 200
 ```
 
-> **本机装不下全量**：全部服务 `mem_limit` 合计 **18.75GB**，而 OrbStack 只有 **7.8GB**，
+> **本机装不下全量**：全部服务 `mem_limit` 合计 **18.75GB**，而本机 Docker VM（Kiri）只有 **7.8GB**，
 > 同时开必被OOM Kill。所以验证是**分 4 批**做的
 > （db+tx+minio+web / nacos+observe+admin / search / mq），每批起完验证→关闭→下一批。
 > 想全开请在 Docker Desktop 里调高内存上限。
@@ -199,3 +199,7 @@ rocketmq   broker 注册到 namesrv 成功rocketmq-dashboard / -> 200
 3. **dashboard 容器内监听 8082 而非镜像 EXPOSE 的 8080**。实测日志
    `Tomcat started on port 8082`，容器内 curl 8080 返回 000。
    所以映射要写 `:8082`，写 `:8080` 连不上。
+4. **brokerIP1 不能写 docker-mac-net.local**（2026-12-20 实测）：
+   该 DNS 名只在 Docker Desktop VM 内注册，OrbStack/Kiri 容器内解析失败（rc=6），
+   表现为 broker 注册成功但发消息全部 `RemotingConnectException`。
+   改用 `host.docker.internal`（容器/宿主机都解析），实测 Producer 全部 SEND_OK。
