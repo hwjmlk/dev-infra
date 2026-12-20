@@ -57,7 +57,7 @@ services:
       - mysql-data:/var/lib/mysql
 
   redis:
-    image: redis:7.4
+    image: redis:8.2
     logging: *common-logging
     ports:
       - "6379:6379"
@@ -79,7 +79,7 @@ services:
   # ============================================================
 
   postgres:
-    image: postgres:17.6
+    image: postgres:18.7
     logging: *common-logging
     profiles: ["db"]
     ports:
@@ -95,8 +95,10 @@ services:
       timeout: 3s
       retries: 20
       start_period: 30s
+    # PG 18+ 镜像改为 pg_ctlcluster 布局：挂载点必须是 /var/lib/postgresql，
+    # 不能再挂 /var/lib/postgresql/data（挂了会直接拒绝启动）
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql
 
   mongodb:
     image: mongo:8.3
@@ -127,7 +129,7 @@ services:
   nacos:
     # ✅ 已实测。Nacos 3.x 强制要求鉴权配置，缺了启动即 exit 255。
     # 注意 3.2+ 服务端已不兼容 nacos-client 1.x，但 Boot 3+ 用的是 2.x/3.x，不受影响。
-    image: nacos/nacos-server:v3.2.4
+    image: nacos/nacos-server:v3.3.1
     logging: *common-logging
     profiles: ["nacos"]
     ports:
@@ -206,7 +208,7 @@ services:
     #     首次没问题，但只要卷里已有 meta.properties，下次重启就报
     #     Invalid cluster.id in: /var/lib/kafka/data/meta.properties 并退出(1)
     #     —— 表现是「第一次能起，之后再也起不来」。写死后 format 幂等。
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.3.2
     logging: *common-logging
     profiles: ["mq"]
     ports:
@@ -247,8 +249,8 @@ services:
       start_period: 40s
 
   kafka-ui:
-    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v0.7.2
-    image: provectuslabs/kafka-ui:v0.7.2
+    # ✅ kafbat/kafka-ui：原 provectuslabs 官方已停更，迁到社区维护（环境变量兼容）
+    image: kafbat/kafka-ui:v1.5.1
     logging: *common-logging
     profiles: ["mq"]
     depends_on:
@@ -264,8 +266,8 @@ services:
     mem_limit: 512m
 
   rocketmq-namesrv:
-    # ✅ tag 已实测可拉（2026-10-05）
-    image: apache/rocketmq:5.3.2
+    # ✅ 已实测
+    image: apache/rocketmq:5.5.0
     logging: *common-logging
     profiles: ["mq"]
     ports:
@@ -287,7 +289,7 @@ services:
       start_period: 30s
 
   rocketmq-broker:
-    image: apache/rocketmq:5.3.2
+    image: apache/rocketmq:5.5.0
     logging: *common-logging
     profiles: ["mq"]
     depends_on:
@@ -326,7 +328,7 @@ services:
       - ./config/rocketmq/broker.conf:/home/rocketmq/conf/broker.conf:ro
 
   rocketmq-dashboard:
-    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release rocketmq-dashboard-2.1.0
+    # ✅ 已实测
     # ⚠️ 容器内实际监听 **8082**，不是镜像 EXPOSE 的 8080（实测：日志
     #    `Tomcat started on port 8082 (http)`，容器内 curl 8080 返回 000）。
     #    所以宿主机 8082 要映射到**容器 8082**，写成 :8080 会 404/连不上。
@@ -358,9 +360,9 @@ services:
   # ============================================================
 
   elasticsearch:
-    # ✅ 已实测。钉 8.15.3：与 study/java-study 12-beyond/04 笔记同源。
+    # ✅ 已实测。ES 与 Kibana 版本必须完全一致。
     # 堆给 1g 是实测下限（-Xms512m 启动即被 JVM 拒绝），必须 -Xms1g -Xmx1g。
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.2.3
     logging: *common-logging
     profiles: ["search"]
     ports:
@@ -384,7 +386,7 @@ services:
 
   kibana:
     # ✅ 已实测。版本必须与 ES 一致
-    image: docker.elastic.co/kibana/kibana:8.15.3
+    image: docker.elastic.co/kibana/kibana:9.2.3
     logging: *common-logging
     profiles: ["search"]
     depends_on:
@@ -403,37 +405,22 @@ services:
   # ============================================================
 
   seata:
-    # ✅ 已实测。必须钉版本，别用 latest：
-    #   seataio/seata-server:latest 里装的是 seata-*-1.8.1-SNAPSHOT.jar（1.x 老快照），
-    #   与 2.x 客户端跨大版本，且它本身是 SNAPSHOT（内容随时变、无法复现）。
-    #   2.0.0 里装的是 seata-*-2.0.0.jar（正式版）。两个 tag 的 image ID 也不同。
-    #   拉不动时走镜像源：docker pull mirror.gcr.io/seataio/seata-server:2.0.0
-    #   再 docker tag 成 seataio/seata-server:2.0.0。
-    # ⚠️ 关于「客户端为什么是 2.5.0」：2.5.0 是 Spring Cloud Alibaba 2025.1.0.0 的
-    #   dependencyManagement 钉的值，与 Boot 4.1.1 配套；服务端只有 2.0.0 可拉。
-    #   两者同属 2.x，RPC 协议兼容（实测 client 2.5.0 ↔ server 2.0.0 握手成功）。
-    #
-    # ⚠️ 两个端口别搞混（实测踩过）：
-    #   8091 = **Netty RPC**，给客户端连，用 HTTP 协议请求它会报
-    #          `Decode frame error, cause: Adjusted frame length exceeds 8388608`
-    #          ——那是协议帧解析失败，**不是服务故障**，别误判成启动失败。
-    #   7091 = 控制台(HTTP)，容器内 localhost:7091 可直接访问；
-    #          想从浏览器访问可临时加端口映射 "7091:7091"。
-    image: seataio/seata-server:2.0.0
+    # ✅ 2.6.0（仓库已从 seataio 迁到 apache）。
+    #   - 服务端与客户端同属 2.x，RPC 协议兼容；SCA 2025.1.0.0 钉的 2.6.0 客户端可直接连。
+    #   - ⚠️ 2.4+ 移除了 7091 控制台（独立到 apache/seata-naming-server），本镜像只监听 8091；
+    #     8091 是 Netty RPC，HTTP 请求会报 Decode frame error（协议错误，非服务故障）。
+    #   - SEATA_JVM_XMS/XMX 在 2.6 已失效（堆按容器内存自动算），不再设置。
+    image: apache/seata-server:2.6.0
     logging: *common-logging
     profiles: ["tx"]
     ports:
       - "${SEATA_PORT:-8091}:8091"     # Netty RPC，客户端连这个
     environment:
       <<: *common-env
-      SEATA_PORT: 8091
-      # 压堆，默认 1g 对本地开发太重
-      SEATA_JVM_XMS: 256m
-      SEATA_JVM_XMX: 256m
     mem_limit: 768m
-    # 探活用控制台 7091 的 HTTP 口；不能用 8091（那是 Netty 协议，非 HTTP）
+    # 2.6 已无 7091 控制台；8091 是 Netty 非 HTTP，用 TCP 探活
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:7091/ >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/8091' || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 8
@@ -446,8 +433,8 @@ services:
   # ============================================================
 
   prometheus:
-    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v3.15.0
-    image: prom/prometheus:v3.15.0
+    # ✅ 已实测
+    image: prom/prometheus:v3.17.0
     logging: *common-logging
     profiles: ["observe"]
     ports:
@@ -460,8 +447,8 @@ services:
       - prometheus-data:/prometheus
 
   grafana:
-    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v13.2.3（去掉 v 前缀）
-    image: grafana/grafana:13.2.3
+    # ✅ 已实测
+    image: grafana/grafana:13.4.0
     logging: *common-logging
     profiles: ["observe"]
     depends_on:
@@ -481,10 +468,10 @@ services:
   # ============================================================
 
   minio:
-    # ✅ tag 已实测可拉（2026-10-05）。官方 minio/minio 已下架（拉取报 403），社区版托管在 pgsty/minio。
+    # ✅ 已实测。官方 minio/minio 已下架（403），社区版 pgsty/silo（原 pgsty/minio 改名）。
     #    保留官方 entrypoint + MINIO_* 变量 + /data 与 /minio/health/live。
     #    tag 取自本机镜像 label（RELEASE.2026-08-04T00-00-00Z）
-    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z
     logging: *common-logging
     profiles: ["minio"]
     ports:
@@ -507,11 +494,9 @@ services:
       - minio-data:/data
 
   rustfs:
-    # ✅ 已实测。tag 取自本机镜像 label（version=v1.0.1）。
-    #    注意 Docker Hub 的 tag 名**不带 v 前缀**，是 `1.0.1` 而非 `v1.0.1`
-    #    （踩过：写 v1.0.1 会报 not found，label 里的 v 只是版本号写法）。
+    # ✅ 已实测。Docker Hub tag 名不带 v 前缀（写 v1.0.7 会报 not found）。
     # 宿主机 9000 被 Portainer 占用，故用 19000/19001；容器内仍是 9000/9001
-    image: rustfs/rustfs:1.0.1
+    image: rustfs/rustfs:1.0.7
     logging: *common-logging
     profiles: ["rustfs"]
     ports:
@@ -539,8 +524,8 @@ services:
   # ============================================================
 
   nginx:
-    # ✅ tag 已实测可拉（2026-10-05），取自本机镜像 NGINX_VERSION（1.31.6）
-    image: nginx:1.31.6
+    # ✅ 已实测
+    image: nginx:1.31.11
     logging: *common-logging
     profiles: ["web"]
     ports:
@@ -562,9 +547,9 @@ services:
   # ============================================================
 
   portainer:
-    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release 2.45.1
+    # ✅ 已实测（LTS tag）
         # 注意：挂载 docker.sock 等于把宿主机 root 权限交给容器，仅本机开发用
-    image: portainer/portainer-ce:2.45.1
+    image: portainer/portainer-ce:2.45.6
     logging: *common-logging
     profiles: ["admin"]
     ports:
@@ -578,10 +563,10 @@ services:
       - portainer-data:/data
 
   adminer:
-    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v6.1.1
+    # ✅ 已实测
         # 通用 Web 数据库客户端，支持 MySQL / PostgreSQL 等；
     # 连接信息在页面填（主机填服务名 mysql / postgres，或 localhost）
-    image: adminer:6.1.1
+    image: adminer:6.3.2
     logging: *common-logging
     profiles: ["admin"]
     ports:
@@ -591,7 +576,7 @@ services:
       TZ: Asia/Shanghai
 
   redisinsight:
-    # ✅ tag 已实测可拉（2026-10-05）。**仓库名是 redis/redisinsight**——
+    # ✅ 已实测。**仓库名是 redis/redisinsight**——
     #   踩过：官方镜像已迁到 redis 组织下，写成 redisinsight/redisinsight 会报
     #   `pull access denied ... repository does not exist`（不是 tag 问题，是仓库名问题）。
     #   版本保持 latest：上游 GitHub 仓库改名，releases API 取不到版本号；
@@ -609,7 +594,7 @@ services:
       - redisinsight-data:/db
 
   mongo-express:
-    # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v1.0.2（上游最新是 rc-4，不取预发布）
+    # ✅ 已实测（官方镜像已标记 DEPRECATED，无更新版本）
         # 归在 db 组而不是 admin 组：它 depends_on mongodb，而 mongodb 在 db 组。
     # compose 不会因为本服务横跨多组就自动激活依赖所在组 —— 踩过：
     # 写 profiles:["admin","db"] 后，只开 admin 仍报

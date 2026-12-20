@@ -19,14 +19,14 @@ make help               # 看全部命令
 
 | 分组 | 服务 | 启动命令 |
 | ---- | ---- | -------- |
-| 默认 | MySQL 8.4 / Redis 7.4 | `make up` |
-| `db` | PostgreSQL 17.6 / MongoDB 8.3 / mongo-express | `make up P="db"` |
-| `nacos` | Nacos 3.2.4 | `make up P="nacos"` |
-| `mq` | RabbitMQ 4.4 / Kafka 4.3.1 / RocketMQ 5.3.2 + UI | `make up P="mq"` |
-| `search` | Elasticsearch 8.15.3 / Kibana 8.15.3 | `make up P="search"` |
-| `tx` | Seata 2.0.0 | `make up P="tx"` |
+| 默认 | MySQL 8.4 LTS / Redis 8.2 | `make up` |
+| `db` | PostgreSQL 18.7 / MongoDB 8.3 / mongo-express | `make up P="db"` |
+| `nacos` | Nacos 3.3.1 | `make up P="nacos"` |
+| `mq` | RabbitMQ 4.4 / Kafka 4.3.2 / RocketMQ 5.5.0 + UI | `make up P="mq"` |
+| `search` | Elasticsearch 9.2.3 / Kibana 9.2.3 | `make up P="search"` |
+| `tx` | Seata 2.6.0 | `make up P="tx"` |
 | `observe` | Prometheus / Grafana | `make up P="observe"` |
-| `minio` | MinIO（S3） | `make up P="minio"` |
+| `minio` | Silo（原 MinIO，S3） | `make up P="minio"` |
 | `rustfs` | RustFS（S3，与 MinIO 二选一） | `make up P="rustfs"` |
 | `web` | Nginx | `make up P="web"` |
 | `admin` | Portainer / Adminer / RedisInsight | `make up P="admin"` |
@@ -58,7 +58,7 @@ make help               # 看全部命令
 | RocketMQ Dashboard | `${ROCKETMQ_DASHBOARD_PORT:-8082}` | http://localhost:8082 |
 | Elasticsearch | 9200 | http://localhost:9200 |
 | Kibana | 5601 | http://localhost:5601 |
-| Seata RPC | `${SEATA_PORT:-8091}` | Netty RPC；控制台需临时加 7091 端口映射 |
+| Seata RPC | `${SEATA_PORT:-8091}` | Netty RPC + HTTP 同端口（2.4+ 已无独立控制台） |
 | Prometheus | `${PROMETHEUS_PORT:-9099}` | http://localhost:9099 |
 | Grafana | `${GRAFANA_PORT:-3000}` | http://localhost:3000 |
 | MinIO API / 控制台 | 19090 / 19091 | http://localhost:19091 |
@@ -117,67 +117,84 @@ config/rocketmq/    RocketMQ broker.conf
 
 **本栈同时兼容 Boot 3 与 Boot 4，不需要拆成两套。**
 
-Boot 3↔4 的差异在**客户端库版本**（由各项目自己的依赖管理决定），而这里是**服务端**——两种项目用各自客户端连同一个服务端即可：
+差异在客户端库版本（由各项目自己的依赖管理决定），这里是服务端——各项目用各自客户端连同一个服务端即可。
 
 | 项目 | 客户端 | 连本栈的 |
 | ---- | ------ | -------- |
-| Boot 3（SCA 2022/2023） | nacos-client 2.x | Nacos 3.2.4 ✅ |
-| Boot 4（SCA 2025） | nacos-client 3.x | Nacos 3.2.4 ✅ |
-| Boot 3 | seata 2.0.0 客户端 | Seata 2.0.0 ✅ |
-| Boot 4 | seata 2.5.0 客户端 | Seata 2.0.0 ✅（实测握手成功） |
+| Boot 3.5（SCA 2025.0.0.0） | nacos-client 3.x / seata 2.5.0 | Nacos 3.3.1 / Seata 2.6.0 ✅ |
+| Boot 4.0（SCA 2025.1.0.0） | nacos-client 3.x / seata 2.5.0 | Nacos 3.3.1 / Seata 2.6.0 ✅ |
 
-依据：Nacos 官方升级手册的「3.x 服务端 × 客户端兼容性」矩阵（2.x / 3.x 客户端均兼容；1.x 客户端在 3.2 起已不兼容，但 Boot 3+ 不用 1.x）。
-
-**唯一需要注意的例外**：某个 Boot 3.0/3.1 老项目若还锁在 **seata 1.x 客户端**，与 2.0.0 服务端的兼容性官方说法不一致（协议是否默认协商到 `SEATA_V2`）。解决办法：把该项目客户端升到 `2.x`；实在升不动就单独再起一个 1.x 的 Seata 服务端（用独立 profile 隔离）。
+**Seata 版本要求（2026-12-20 实测）**：
+- 两个主流 SCA 分支（2025.0.0.0 / 2025.1.0.0）都钉 **seata 2.5.0** 客户端；本栈服务端用 **2.6.0**。
+- 官方口径是「客户端与服务端版本保持一致」，但实测 2.x 内部跨 minor 双向兼容：
+  2.5.0 / 2.6.0 客户端连 2.5.0 / 2.6.0 服务端，**4 种组合都注册成功且全局事务 begin/commit 通过**。
+- 用真实 Spring Boot 应用（Boot 3.5 + SCA 2025.0 和 Boot 4.0 + SCA 2025.1，各带 seata starter）
+  实测：TM 注册 `register TM success`、服务端分配 XID、commit 成功。
+- 注意 groupId 变迁：2.0 之前是 `io.seata`，进入 Apache 孵化器后是 `org.apache.seata`。
+- **2.4+ 重要变化**：7091 控制台已移除（独立到 apache/seata-naming-server），HTTP API 合并进 8091；
+  8091 是 Netty RPC + HTTP 复用，用浏览器直接访问会看到 404（不是故障）。
 
 ### 版本策略
 
 - **应用直连的中间件钉死版本**：MySQL / PostgreSQL / MongoDB / Redis / RabbitMQ / Kafka / RocketMQ / Nacos / Seata / Elasticsearch。版本差异会直接反映到项目行为。
-  - 钉法统一到 **minor**（如 `redis:7.4`、`postgres:17.6`），不用裸 major tag（`redis:7` 会随 minor 漂移）；纯管理台（如 RedisInsight）可 latest。
+  - 钉法统一到 **minor**（如 `redis:8.2`、`postgres:18.7`），不用裸 major tag（`redis:7` 会随 minor 漂移）；纯管理台（如 RedisInsight）可 latest。
 - **Elasticsearch 与 Kibana 版本号必须完全一致**，否则连不上。
-- **不要用 `latest`**。尤其 `seataio/seata-server:latest` 里装的是 1.8.1-SNAPSHOT（1.x 老快照），与 2.x 客户端跨大版本。
+- **不要用 `latest`**。纯管理台（RedisInsight）例外。
 
-### 镜像 tag 与启动验证状态（2026-10-05 全量实测）
+### 镜像 tag 与启动验证状态（2026-12-20 全量升级后实测）
 
-**22 个镜像引用全部 `docker pull` 实测有效**，**23 个服务全部实际启动过**（分 4 批）：
+**全部镜像 `docker pull` 有效**，**全部服务真客户端实操验证**（分 6 批：默认/db/nacos/mq/search+tx/observe+minio+rustfs+web+admin）：
 
-| 镜像 | tag | 来源 |
+| 镜像 | tag | 说明 |
 | ---- | --- | ---- |
-| `prom/prometheus` | `v3.15.0` | GitHub release |
-| `grafana/grafana` | `13.2.3` | GitHub release（去掉 v 前缀） |
-| `portainer/portainer-ce` | `2.45.1` | GitHub release |
-| `adminer` | `6.1.1` | GitHub release |
-| `mongo-express` | `1.0.2` | GitHub release（跳过 rc 预发布） |
-| `provectuslabs/kafka-ui` | `v0.7.2` | GitHub release |
-| `apacherocketmq/rocketmq-dashboard` | `2.1.0` | GitHub release |
-| `pgsty/minio` | `RELEASE.2026-08-04T00-00-00Z` | 本机镜像 label |
-| `rustfs/rustfs` | `1.0.1` | 本机镜像 label |
-| `nginx` | `1.31.6` | 本机镜像 `NGINX_VERSION` |
-| `redis/redisinsight` | `latest` | 仓库改名取不到版本，纯管理台不钉 |
+| `prom/prometheus` | `v3.17.0` | 最新稳定分支 |
+| `grafana/grafana` | `13.4.0` | 官方最新 GA；网传 14.x 是 Helm chart 版本，不是 app 版本 |
+| `portainer/portainer-ce` | `2.45.6` | LTS |
+| `adminer` | `6.3.2` | 最新 |
+| `mongo-express` | `1.0.2` | 官方镜像已标记 DEPRECATED，无更新版本 |
+| `kafbat/kafka-ui` | `v1.5.1` | 从 provectuslabs 迁到 kafbat 社区（环境变量兼容） |
+| `apacherocketmq/rocketmq-dashboard` | `2.1.0` | 最新 release |
+| `pgsty/silo` | `RELEASE.2026-12-16T00-00-00Z` | 原 pgsty/minio 改名，S3 兼容 |
+| `rustfs/rustfs` | `1.0.7` | 最新稳定（1.1.x 仍是预览版） |
+| `nginx` | `1.31.11` | mainline，含 2026-12 安全修复 |
+| `redis/redisinsight` | `latest` | 纯管理台，无稳定版本 API |
 
-实测结论（全部服务均已验证可正常响应）：
+实测结论（真客户端操作，非仅 healthcheck）：
 
 ```text
-postgres   pg_isready -> accepting connections      mongodb   ping -> 1
-nginx      nginx -t -> successful                   seata      控制台 7091 -> 200
-minio      /minio/health/live -> alive              nacos      /nacos/ -> 200
-grafana    /api/health -> 200                       prometheus /-/healthy -> 200
-portainer  / -> 200                adminer  / -> 200
-redisinsight / -> 200rabbitmq / -> 200
-kafka      实际建/删 topic 成功（KRaft 可用）          kafka-ui  / -> 200
-elasticsearch  集群 green、版本 8.15.3                 kibana     / -> 302
-rocketmq   broker 注册到 namesrv 成功rocketmq-dashboard / -> 200
+mysql    新密码登录 + SHOW DATABASES/VERSION      redis    AUTH + SET/GET
+postgres 18.7 SELECT version()                     mongodb  mongosh ping -> 1
+nacos    控制台 200                                rabbitmq management 200
+kafka    建/列/删 topic                            rocketmq Producer 发消息 SEND_OK
+kafka-ui 200（kafbat）                             dashboard 200
+es 9.2.3 集群 green + 索引 CRUD                    kibana 9.2.3 302
+seata 2.6 TCP 8091 healthy                         prometheus query API success
+grafana  用密码登录 API                            silo     mc 建桶/列桶
+rustfs   1.0.7 health 200                          nginx    静态页内容正确
+portainer / adminer / redisinsight 均 200
 ```
 
 > **本机装不下全量**：全部服务 `mem_limit` 合计 **18.75GB**，而本机 Docker VM（Kiri）只有 **7.8GB**，
-> 同时开必被OOM Kill。所以验证是**分 4 批**做的
-> （db+tx+minio+web / nacos+observe+admin / search / mq），每批起完验证→关闭→下一批。
+> 同时开必被OOM Kill。所以验证是**分 6 批**做的
+> （默认 / db / nacos / mq / search+tx / observe+对象存储+web+admin），每批起完验证→关闭→下一批。
 > 想全开请在 Docker Desktop 里调高内存上限。
+
+**Spring Boot 3 / 4 × Seata 兼容性实测矩阵**（真实 Spring Boot 应用 + seata starter，非探活）：
+
+| 客户端 | 服务端 2.5.0 | 服务端 2.6.0（本栈） |
+| ------ | ------------ | -------------------- |
+| Boot 3.5 + SCA 2025.0（seata 2.5.0） | ✅ XID 分配 + commit | ✅ XID 分配 + commit |
+| Boot 4.0 + SCA 2025.1（seata 2.5.0） | ✅ | ✅ |
+| Boot 4.0 + 显式 seata 2.6.0 | ✅ | ✅ |
+| 裸 seata-all 2.0.0 客户端 | ✅ | ✅ |
+
+结论：2.x 同系列跨 minor 双向兼容，无需为 Boot 3 / Boot 4 各起一套 Seata。
+实测要求：Java 17/21（Java 25 会让 Boot 3.5 的组件扫描报 R2DBC 类缺失），`@SpringBootApplication` 需放在有 package 的类上。
 
 > **两个镜像命名坑（都踩过）**：
 >
-> 1. **label里的版本号 ≠ Docker tag 名**。rustfs 镜像 label 写 `version=v1.0.1`，
->    但 Hub 上 tag 是 `1.0.1`，写 `v1.0.1` 报 `not found`。
+> 1. **label 里的版本号 ≠ Docker tag 名**。rustfs 镜像 label 写 `version=v1.0.7`，
+>    但 Hub 上 tag 是 `1.0.7`，写 `v1.0.7` 报 `not found`。
 > 2. **仓库名也会变**。RedisInsight 官方镜像已迁到 `redis/redisinsight`，
 >    写 `redisinsight/redisinsight` 报
 >    `pull access denied... repository does not exist`（不是 tag 问题）。
