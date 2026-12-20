@@ -1,84 +1,15 @@
 # ============================================================
-# devstack —— 通用 Java 开发中间件栈（独立于单一项目仓库，但作为本机统一中间件栈被多个项目共用）
+# devstack —— 通用 Java 开发中间件栈
 #
-# 定位：用 Docker 提供 Java 后端常用的「基础设施 / 中间件」，
-#       工具链（JDK / Maven）仍留在本机，容器只跑中间件。
+# 定位：macOS 本机开发用（Docker Desktop / OrbStack），非 CI / 生产；
+#       工具链（JDK/Maven）在本机，容器只跑中间件。
 #
-# ---------- 运行环境（本栈只面向「本机本地开发」）----------
-#   - 目标环境：macOS + Docker Desktop / OrbStack，不是 CI，也不是生产。
-#   - 工具链在本机：JDK / Maven 由 mise 等管理，不进容器；容器仅承载中间件。
-#   - 需 .env：敏感配置（密码 / token）在 .env（已 gitignore），从 .env.example 复制后填写。
-#   - 网络模型：本机直接运行的应用用 `localhost:<port>` 连已发布端口；容器间用服务名
-#     （mysql / redis / kafka …）互访。跨 compose 项目要互通时，改用 localhost 端口即可。
-#   - 生命周期：不设 restart（默认 no），Docker 重启后不自动拉起，按需 `make up` / `make down`。
+# 用法：cp .env.example .env 填密码（标 :? 的变量必填，缺了启动即报错）。
+#       入口是 Makefile：make up / make up P="mq search" / make help。
+#       不带 make 的等价命令：docker compose --profile <组> up -d。
 #
-# ---------- 与 java-study 等项目的绑定（为什么会有两套编排）----------
-#   - 本栈是「作者实测全量栈」：覆盖 MQ / Nacos / ES / Seata 等，用于实测
-#     java-study 的 todo-api 与各阶段示例——应用用 ./mvnw spring-boot:run 在本机起，
-#     连本栈发布到 localhost 的 3306 / 6379 等端口。
-#   - java-study 读者视角另有精简栈 `todo-api/compose.yml`（正文只写这个）：
-#     它自带 mysql / redis，走自己的 compose 网络，与本栈是两套独立网络、互不干扰；
-#     但若同时把两者都发布到本机 3306 / 6379，会端口冲突——只跑一套即可。
-#   - 优先级：读者学 java-study 用项目内精简栈足够；本栈给作者做全量集成实测。
-#   - 也适用于其它任意 Java 项目：只要应用在本机跑、连 localhost 端口，或容器化后共享网络。
-#
-# ---------- 快速开始（推荐用 Makefile，不必背 profile 组合）----------
-#   make up          启动默认栈（MySQL + Redis），最常用
-#   make up mq       再叠加消息队列
-#   make ps          看状态
-#   make down        停止（保留数据）
-#   make clean       停止并删掉所有数据卷（真·从零开始）
-#   make help        看全部可用命令
-#
-# ---------- 不带 Makefile 的等价命令 ----------
-#   docker compose up -d                    # 默认栈
-#   docker compose --profile mq up -d       # 叠加某组
-#   docker compose --profile mq --profile search up -d   # 叠加多组
-#   docker compose down                     # 停（保留数据）
-#   docker compose down -v                  # 停 + 清数据
-#
-# ---------- profile 分组一览 ----------
-#   （无）  默认      MySQL / Redis
-#   db      数据库    PostgreSQL / MongoDB
-#   nacos   注册中心  Nacos
-#   mq      消息队列  RabbitMQ / Kafka / RocketMQ + 各自的 UI
-#   search  搜索      Elasticsearch / Kibana
-#   tx      事务      Seata
-#   observe 可观测    Prometheus / Grafana
-#   minio   对象存储  MinIO      ┐ 二选一，别同时开
-#   rustfs  对象存储  RustFS     ┘
-#   web     反代      Nginx
-#   admin   管理台    Portainer / Adminer / RedisInsight / mongo-express
-#
-# ---------- 版本策略（重要，别随手改成 latest）----------
-#   1. 应用直连的中间件 → 钉死版本。版本差异会直接反映到项目行为上。
-#      MySQL / PostgreSQL / MongoDB / Redis / RabbitMQ / Kafka /
-#      RocketMQ / Nacos / Seata / Elasticsearch(+Kibana 必须同版本)
-#   2. 纯工具与管理台 → 同样钉版本。tag 与**启动**均已于 2026-10-05 全量实测通过
-#      （22 个镜像 pull + 23 个服务实际起并验证响应）。
-#   3. Elasticsearch 与 Kibana 版本号必须完全一致，否则连不上。
-#
-# ---------- Boot 3 / Boot 4 兼容性（2026-10 查证）----------
-#   本栈服务端同时兼容 Spring Boot 3 与 Boot 4 项目，无需拆成两套。
-#   原因：Boot 3↔4 的差异在「客户端库版本」（由各项目自己的依赖管理决定），
-#   而这里是服务端。两种项目各自用对应客户端连同一个服务端即可：
-#     Boot 3（SCA 2022/2023）→ nacos-client 2.x  → 连 Nacos 3.2.4 ✅
-#     Boot 4（SCA 2025）    → nacos-client 3.x  → 连 Nacos 3.2.4 ✅
-#     Boot 3                → seata 2.0.0 客户端 → 连 Seata 2.0.0 ✅
-#     Boot 4                → seata 2.5.0 客户端 → 连 Seata 2.0.0 ✅（实测握手成功）
-#   依据：Nacos 官方升级手册「3.x 服务端 × 客户端兼容性」矩阵。
-#   ⚠️ 唯一例外：若某个 Boot 3.0/3.1 老项目还锁在 seata 1.x 客户端，
-#      2.0.0 服务端的兼容性官方说法不一致。把该项目的客户端升到 2.x 即可；
-#      实在升不动就单独再起一个 1.x 的 Seata 服务端（用 profile 隔离）。
-#   ⚠️ 另：Nacos 3.2 服务端已不兼容 nacos-client 1.x（Boot 2 时代），
-#      本栈面向 Boot 3+，不受影响。
-#
-# ---------- 其它约定 ----------
-#   - 密码等敏感配置在 .env（已 gitignore），.env.example 是模板，需复制成 .env。
-#   - 端口全局固定；本机访问用 localhost，容器间用服务名互访。
-#   - 不设 restart 策略（默认 no）：Docker Desktop 重启后不自动拉起，按需 make up。
-#   - mem_limit 是「防单个服务吃满内存」的上限，不是保证值，按本机内存调。
-#   - 与项目内的 docker-compose.dev.yml 可能抢 3306/6379，用本栈前先停那个。
+# 分组 / 端口 / 版本策略 / Boot 3&4 兼容性 / 实测与踩坑记录 → 见 README.md。
+# 本文件只保留「每个服务为什么这么写」的服务级注释。
 # ============================================================
 
 name: devstack
@@ -399,7 +330,7 @@ services:
     #    `make down` 后就没了，要重来再起——本地调试本来也不需要持久化。
     #    若确实需要持久化，先别挂这个卷，另行验证后再加。
     volumes:
-      - ./rocketmq/broker.conf:/home/rocketmq/conf/broker.conf:ro
+      - ./config/rocketmq/broker.conf:/home/rocketmq/conf/broker.conf:ro
 
   rocketmq-dashboard:
     # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release rocketmq-dashboard-2.1.0
@@ -535,7 +466,7 @@ services:
       - "${PROMETHEUS_PORT:-9099}:9090"
     mem_limit: 512m
     volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ds-prometheus-data:/prometheus
 
   grafana:
@@ -569,8 +500,8 @@ services:
     logging: *common-logging
     profiles: ["minio"]
     ports:
-      - "${MINIO_API_PORT:-9090}:9000"         # S3 API
-      - "${MINIO_CONSOLE_PORT:-9091}:9001"     # Web 控制台
+      - "${MINIO_API_PORT:-19090}:9000"         # S3 API
+      - "${MINIO_CONSOLE_PORT:-19091}:9001"     # Web 控制台
     environment:
       <<: *common-env
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
@@ -620,11 +551,11 @@ services:
     logging: *common-logging
     profiles: ["web"]
     ports:
-      - "${NGINX_PORT:-80}:80"
+      - "${NGINX_PORT:-8080}:80"
     mem_limit: 256m
     volumes:
-      - ./nginx/conf.d:/etc/nginx/conf.d:ro   # 站点配置
-      - ./nginx/html:/usr/share/nginx/html:ro # 静态页面根目录
+      - ./config/nginx/conf.d:/etc/nginx/conf.d:ro   # 站点配置
+      - ./config/nginx/html:/usr/share/nginx/html:ro # 静态页面根目录
     healthcheck:
       test: ["CMD-SHELL", "nginx -t"]
       interval: 30s

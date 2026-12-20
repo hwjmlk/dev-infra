@@ -40,7 +40,7 @@ PROFILES := $(foreach p,$(P),--profile $(p))
 # 服务名：未传时为空，由 logs/restart 的守卫给出用法提示
 SVC := $(S)
 
-.PHONY: help up down clean status ps logs restart pull config validate \
+.PHONY: help up down clean status ps logs restart pull config validate urls \
         db nacos mq search tx observe minio rustfs web admin all
 
 help: ## 显示本帮助
@@ -66,6 +66,7 @@ help: ## 显示本帮助
 	@echo ""
 	@echo "  日常"
 	@echo "    make ps            查看状态（等同 make status）"
+	@echo "    make urls          打印已启动服务的控制台地址"
 	@echo "    make logs S=<服务>  跟踪日志，如 make logs S=mysql"
 	@echo "    make restart S=<服务> 重启单个服务，如 make restart S=mysql"
 	@echo "    make pull          拉取已启用服务的镜像"
@@ -118,13 +119,11 @@ pull: ## 拉取镜像
 config: ## 展开最终配置(排查变量插值问题)
 	$(COMPOSE) $(PROFILES) config
 
-validate: ## 校验配置 + 检查必填变量齐全
-	@$(COMPOSE) config -q && echo "✅ 配置语法 OK"
-	@missing=0; \
-	for v in MYSQL_ROOT_PASSWORD REDIS_PASSWORD; do \
-	  grep -qE "^$$v=.+" .env || { echo "❌ .env 缺少 $$v"; missing=1; }; \
-	done; \
-	[ $$missing -eq 0 ] && echo "✅ 必填变量齐全" || exit 1
+validate: ## 校验配置语法（必填变量由 compose 的 :? 直接把关）
+	@$(COMPOSE) config -q && echo "✅ 配置语法 OK（必填变量缺失时这里会直接报错）"
+
+urls: ## 打印当前已启动服务的访问地址（含控制台）
+	@$(COMPOSE) ps --format '{{.Service}}\t{{.State}}' | awk 'function env(k,d){return (ENVIRON[k]!="")?ENVIRON[k]:d} BEGIN{u["mysql"]="localhost:3306";u["redis"]="localhost:6379";u["nacos"]="http://localhost:" env("NACOS_PORT","8848") "/nacos";u["rabbitmq"]="http://localhost:15672";u["kafka-ui"]="http://localhost:" env("KAFKA_UI_PORT","8899");u["rocketmq-dashboard"]="http://localhost:" env("ROCKETMQ_DASHBOARD_PORT","8082");u["kibana"]="http://localhost:5601";u["elasticsearch"]="http://localhost:9200";u["prometheus"]="http://localhost:" env("PROMETHEUS_PORT","9099");u["grafana"]="http://localhost:" env("GRAFANA_PORT","3000");u["minio"]="http://localhost:" env("MINIO_CONSOLE_PORT","19091");u["rustfs"]="http://localhost:" env("RUSTFS_CONSOLE_PORT","19001");u["nginx"]="http://localhost:" env("NGINX_PORT","8080");u["portainer"]="http://localhost:" env("PORTAINER_PORT","9000");u["adminer"]="http://localhost:" env("ADMINER_PORT","8090");u["redisinsight"]="http://localhost:" env("REDIS_INSIGHT_PORT","5540");u["mongo-express"]="http://localhost:" env("MONGO_EXPRESS_PORT","8081")} $$2=="running" && ($$1 in u){printf "  %-18s %s\n",$$1,u[$$1];n++} END{if(n==0)print "（没有 running 状态的服务，先 make up）"}'
 
 # ---- 分组快捷方式 ----
 db: ## 仅 PostgreSQL + MongoDB

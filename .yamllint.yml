@@ -1,0 +1,11 @@
+# yamllint 配置 —— compose.yaml 里长行多为有价值的中文注释与必要的环境变量值，
+# 不为 80 列断行牺牲可读性；document-start 与注释空格等纯风格项一并放宽。
+extends: default
+
+rules:
+  line-length: disable
+  document-start: disable
+  comments:
+    ignore-shebangs: true
+    min-spaces-from-content: 1
+  comments-indentation: disable

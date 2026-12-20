@@ -9,6 +9,7 @@ cp .env.example .env    # 首次：复制模板并改密码
 make up                 # 启动默认栈（MySQL + Redis）
 make up P="mq"         # 叠加消息队列
 make ps                 # 看状态
+make urls               # 打印已启动服务的访问地址
 make help               # 看全部命令
 ```
 
@@ -38,7 +39,81 @@ make help               # 看全部命令
 > 给 `mongo-express` 写 `profiles: ["admin","db"]` 也**没用**——compose 不会因为某服务横跨多组
 > 就自动激活它依赖所在的组。故 `mongo-express` 归入 `db` 组。
 
-## Spring Boot 3 / 4 兼容性
+## 端口与控制台一览
+
+宿主机端口（左）→ 容器内标准端口（右）。改端口去 `.env`，各变量见 `.env.example` 注释。
+`make urls` 可随时打印**当前已启动**服务的访问地址，免翻本表。
+
+| 服务 | 宿主机端口 | 访问地址 |
+| ---- | ---------- | -------- |
+| MySQL | 3306 | `localhost:3306` |
+| Redis | 6379 | `localhost:6379` |
+| PostgreSQL | 5432 | `localhost:5432` |
+| MongoDB | 27017 | `mongodb://localhost:27017` |
+| Nacos | `${NACOS_PORT:-8848}` | http://localhost:8848/nacos |
+| RabbitMQ 管理台 | 15672 | http://localhost:15672 |
+| Kafka | 9092 | `localhost:9092` |
+| Kafka UI | `${KAFKA_UI_PORT:-8899}` | http://localhost:8899 |
+| RocketMQ namesrv / broker | 9876 / 10911 | 客户端连 `localhost:9876` |
+| RocketMQ Dashboard | `${ROCKETMQ_DASHBOARD_PORT:-8082}` | http://localhost:8082 |
+| Elasticsearch | 9200 | http://localhost:9200 |
+| Kibana | 5601 | http://localhost:5601 |
+| Seata RPC | `${SEATA_PORT:-8091}` | Netty RPC；控制台需临时加 7091 端口映射 |
+| Prometheus | `${PROMETHEUS_PORT:-9099}` | http://localhost:9099 |
+| Grafana | `${GRAFANA_PORT:-3000}` | http://localhost:3000 |
+| MinIO API / 控制台 | 19090 / 19091 | http://localhost:19091 |
+| RustFS API / 控制台 | 19000 / 19001 | http://localhost:19001 |
+| Nginx | `${NGINX_PORT:-8080}` | http://localhost:8080 |
+| Portainer | `${PORTAINER_PORT:-9000}` | http://localhost:9000 |
+| Adminer | `${ADMINER_PORT:-8090}` | http://localhost:8090 |
+| RedisInsight | `${REDIS_INSIGHT_PORT:-5540}` | http://localhost:5540 |
+| mongo-express | `${MONGO_EXPRESS_PORT:-8081}` | http://localhost:8081 |
+
+## 常用操作
+
+```bash
+make ps                 # 状态（含未启动的 profile）
+make urls               # 打印已启动服务的访问地址
+make logs S=mysql      # 跟踪日志
+make restart S=mysql   # 重启单个服务
+make pull               # 拉取镜像
+make down               # 停止（保留数据）
+make clean              # 停止 + 删除所有数据卷（不可逆，会二次确认）
+make config             # 展开最终配置，排查变量插值
+make validate           # 校验配置语法（必填变量由 compose 的 :? 把关）
+```
+
+## 约定
+
+- 密码等敏感配置在 `.env`（已 gitignore），模板是 `.env.example`（会提交）。
+- compose 里标了 `:?` 的变量是**必填**，缺了会直接报错而不是静默用空值。
+- **不要在 `.env` 里写 `COMPOSE_PROJECT_NAME`**：项目名由 `compose.yaml` 顶层的 `name: devstack` 决定，而 `.env` 里的 `COMPOSE_PROJECT_NAME` 优先级更高，两处不一致会让卷前缀悄悄改名（表现为「数据卷找不到 / 凭空多出一堆空卷」）。
+- 不设 `restart` 策略：Docker Desktop 重启后不自动拉起，按需 `make up`。
+- `mem_limit` 是防单个服务吃满内存的上限，按本机内存调。
+- 日志已配轮转（`10m × 3`），不会无限增长。
+- 端口左边宿主机、右边容器内标准端口；容器间用服务名互访（`mysql:3306`）。
+- 与项目内的 `docker-compose.dev.yml` 可能抢 3306/6379，用本栈前先停那个。
+- MinIO 与 RustFS **二选一**，别同时开。
+
+## 文件
+
+```text
+compose.yaml        编排文件（唯一，含 profile 分组与服务级踩坑注释）
+Makefile            命令封装（up/urls/logs/validate…）
+.env                真实密码（gitignore）
+.env.example        模板（提交）
+config/nginx/       Nginx 站点配置与静态文件
+config/prometheus/  Prometheus 抓取配置
+config/rocketmq/    RocketMQ broker.conf
+```
+
+改 Nginx / Prometheus / RocketMQ 配置：改 `config/` 下 bind mount 指向的文件，然后 `make restart S=<服务>`。
+
+---
+
+## 附录
+
+### Spring Boot 3 / 4 兼容性
 
 **本栈同时兼容 Boot 3 与 Boot 4，不需要拆成两套。**
 
@@ -55,7 +130,7 @@ Boot 3↔4 的差异在**客户端库版本**（由各项目自己的依赖管�
 
 **唯一需要注意的例外**：某个 Boot 3.0/3.1 老项目若还锁在 **seata 1.x 客户端**，与 2.0.0 服务端的兼容性官方说法不一致（协议是否默认协商到 `SEATA_V2`）。解决办法：把该项目客户端升到 `2.x`；实在升不动就单独再起一个 1.x 的 Seata 服务端（用独立 profile 隔离）。
 
-## 版本策略
+### 版本策略
 
 - **应用直连的中间件钉死版本**：MySQL / PostgreSQL / MongoDB / Redis / RabbitMQ / Kafka / RocketMQ / Nacos / Seata / Elasticsearch。版本差异会直接反映到项目行为。
 - **Elasticsearch 与 Kibana 版本号必须完全一致**，否则连不上。
@@ -74,7 +149,7 @@ Boot 3↔4 的差异在**客户端库版本**（由各项目自己的依赖管�
 | `mongo-express` | `1.0.2` | GitHub release（跳过 rc 预发布） |
 | `provectuslabs/kafka-ui` | `v0.7.2` | GitHub release |
 | `apacherocketmq/rocketmq-dashboard` | `2.1.0` | GitHub release |
-| `pgsty/minio` | `RELEASE-2026-08-04T00-00-00Z` | 本机镜像 label |
+| `pgsty/minio` | `RELEASE.2026-08-04T00-00-00Z` | 本机镜像 label |
 | `rustfs/rustfs` | `1.0.1` | 本机镜像 label |
 | `nginx` | `1.31.6` | 本机镜像 `NGINX_VERSION` |
 | `redis/redisinsight` | `latest` | 仓库改名取不到版本，纯管理台不钉 |
@@ -123,43 +198,3 @@ rocketmq   broker 注册到 namesrv 成功rocketmq-dashboard / -> 200
 3. **dashboard 容器内监听 8082 而非镜像 EXPOSE 的 8080**。实测日志
    `Tomcat started on port 8082`，容器内 curl 8080 返回 000。
    所以映射要写 `:8082`，写 `:8080` 连不上。
-
-## 常用操作
-
-```bash
-make ps                 # 状态（含未启动的 profile）
-make status           # 同 ps
-make logs S=mysql      # 跟踪日志
-make restart S=mysql   # 重启单个服务
-make pull               # 拉取镜像
-make down               # 停止（保留数据）
-make clean              # 停止 + 删除所有数据卷（不可逆，会二次确认）
-make config             # 展开最终配置，排查变量插值
-make validate           # 校验配置 + 检查必填变量
-```
-
-## 约定
-
-- 密码等敏感配置在 `.env`（已 gitignore），模板是 `.env.example`（会提交）。
-- compose 里标了 `:?` 的变量是**必填**，缺了会直接报错而不是静默用空值。
-- **不要在 `.env` 里写 `COMPOSE_PROJECT_NAME`**：项目名由 `compose.yaml` 顶层的 `name: devstack` 决定，而 `.env` 里的 `COMPOSE_PROJECT_NAME` 优先级更高，两处不一致会让卷前缀悄悄改名（表现为「数据卷找不到 / 凭空多出一堆空卷」）。
-- 不设 `restart` 策略：Docker Desktop 重启后不自动拉起，按需 `make up`。
-- `mem_limit` 是防单个服务吃满内存的上限，按本机内存调。
-- 日志已配轮转（`10m × 3`），不会无限增长。
-- 端口左边宿主机、右边容器内标准端口；容器间用服务名互访（`mysql:3306`）。
-- 与项目内的 `docker-compose.dev.yml` 可能抢 3306/6379，用本栈前先停那个。
-- MinIO 与 RustFS **二选一**，别同时开。
-
-## 文件
-
-```text
-compose.yaml     编排文件（唯一）
-Makefile         命令封装
-.env             真实密码（gitignore）
-.env.example     模板（提交）
-nginx/           Nginx 站点配置与静态文件
-prometheus/      Prometheus 抓取配置
-rocketmq/        RocketMQ broker.conf
-```
-
-改 Nginx / Prometheus / RocketMQ 配置：改 bind mount 指向的文件，然后 `make restart S=<服务>`。
