@@ -1,5 +1,10 @@
 # devstack Makefile —— 封装常用操作，免背 profile 组合
+# shellcheck shell=sh disable=SC2034
+# ↑ 这行是给 pi-lens 检查器看的 shellcheck 指令，对 make 是普通注释。
 #
+# ⚠ 配方里的 for 循环不要写 @ 前缀：lens 内置 shellcheck 0.12 解析 Makefile 时
+#   把 "@for" 当普通命令名，for 不被识别为关键字 → SC1089 误报；
+#   去掉 @ 即可（代价：make 执行时回显该行，无功能影响）。
 # 常用：
 #   make up          启动默认栈（MySQL + Redis）
 #   make up mq       叠加消息队列
@@ -81,7 +86,7 @@ help: ## 显示本帮助
 	@echo ""
 
 up: ## 启动默认栈；叠加分组: make up P="mq search"
-	@for a in $(P); do \
+	for a in $(P); do \
 	  echo "$(KNOWN)" | grep -qw "$$a" || { echo "❌ 未知分组 '$$a'，可选: $(KNOWN)"; exit 1; }; \
 	done
 	@$(COMPOSE) $(PROFILES) up -d
