@@ -1,5 +1,5 @@
 # ============================================================
-# devstack —— 通用 Java 开发中间件栈
+# dev-infra —— 通用 Java 开发中间件栈
 #
 # 定位：macOS 本机开发用（Kiri / Docker Desktop），非 CI / 生产；
 #       工具链（JDK/Maven）在本机，容器只跑中间件。
@@ -12,7 +12,7 @@
 # 本文件只保留「每个服务为什么这么写」的服务级注释。
 # ============================================================
 
-name: devstack
+name: dev-infra
 
 # ---------- 公共默认值（YAML anchor，避免每个服务重复写）----------
 x-env: &common-env
@@ -33,7 +33,6 @@ services:
 
   mysql:
     image: mysql:8.4
-    container_name: ds-mysql
     logging: *common-logging
     ports:
       - "3306:3306"
@@ -55,11 +54,10 @@ services:
       retries: 20
       start_period: 30s
     volumes:
-      - ds-mysql-data:/var/lib/mysql
+      - mysql-data:/var/lib/mysql
 
   redis:
     image: redis:7.4
-    container_name: ds-redis
     logging: *common-logging
     ports:
       - "6379:6379"
@@ -74,7 +72,7 @@ services:
     environment:
       TZ: Asia/Shanghai
     volumes:
-      - ds-redis-data:/data
+      - redis-data:/data
 
   # ============================================================
   # 其它数据库 (profile: db)
@@ -82,7 +80,6 @@ services:
 
   postgres:
     image: postgres:17.6
-    container_name: ds-postgres
     logging: *common-logging
     profiles: ["db"]
     ports:
@@ -99,11 +96,10 @@ services:
       retries: 20
       start_period: 30s
     volumes:
-      - ds-postgres-data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql/data
 
   mongodb:
     image: mongo:8.3
-    container_name: ds-mongodb
     logging: *common-logging
     profiles: ["db"]
     ports:
@@ -120,8 +116,8 @@ services:
       retries: 10
       start_period: 30s
     volumes:
-      - ds-mongo-data:/data/db
-      - ds-mongo-configdb:/data/configdb
+      - mongo-data:/data/db
+      - mongo-configdb:/data/configdb
 
   # ============================================================
   # 配置 / 注册中心 (profile: nacos)
@@ -132,7 +128,6 @@ services:
     # ✅ 已实测。Nacos 3.x 强制要求鉴权配置，缺了启动即 exit 255。
     # 注意 3.2+ 服务端已不兼容 nacos-client 1.x，但 Boot 3+ 用的是 2.x/3.x，不受影响。
     image: nacos/nacos-server:v3.2.4
-    container_name: ds-nacos
     logging: *common-logging
     profiles: ["nacos"]
     ports:
@@ -158,7 +153,7 @@ services:
       retries: 10
       start_period: 60s   # 3.x 启动较慢（Spring Boot 初始化），给足时间
     volumes:
-      - ds-nacos-data:/home/nacos/data
+      - nacos-data:/home/nacos/data
 
   # ============================================================
   # 消息队列 (profile: mq)
@@ -177,7 +172,6 @@ services:
   rabbitmq:
     # ✅ 已实测。4.x 起 tag 是 `4-management`（不再有 -alpine 变体）
     image: rabbitmq:4.4-management
-    container_name: ds-rabbitmq
     logging: *common-logging
     profiles: ["mq"]
     ports:
@@ -195,7 +189,7 @@ services:
       retries: 10
       start_period: 60s   # 4.x 启动比 3.x 慢（要等 Erlang VM + 插件加载）
     volumes:
-      - ds-rabbitmq-data:/var/lib/rabbitmq
+      - rabbitmq-data:/var/lib/rabbitmq
 
   kafka:
     # ✅ 已实测。4.x 只支持 KRaft（ZooKeeper 已在 4.0 彻底移除），换 KRAFT 必须换镜像：
@@ -213,7 +207,6 @@ services:
     #     Invalid cluster.id in: /var/lib/kafka/data/meta.properties 并退出(1)
     #     —— 表现是「第一次能起，之后再也起不来」。写死后 format 幂等。
     image: apache/kafka:4.3.1
-    container_name: ds-kafka
     logging: *common-logging
     profiles: ["mq"]
     ports:
@@ -245,7 +238,7 @@ services:
       - /etc/kafka/secrets
       - /mnt/shared/config
     volumes:
-      - ds-kafka-data:/var/lib/kafka/data
+      - kafka-data:/var/lib/kafka/data
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
       interval: 15s
@@ -256,7 +249,6 @@ services:
   kafka-ui:
     # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v0.7.2
     image: provectuslabs/kafka-ui:v0.7.2
-    container_name: ds-kafka-ui
     logging: *common-logging
     profiles: ["mq"]
     depends_on:
@@ -274,7 +266,6 @@ services:
   rocketmq-namesrv:
     # ✅ tag 已实测可拉（2026-10-05）
     image: apache/rocketmq:5.3.2
-    container_name: ds-rocketmq-namesrv
     logging: *common-logging
     profiles: ["mq"]
     ports:
@@ -297,7 +288,6 @@ services:
 
   rocketmq-broker:
     image: apache/rocketmq:5.3.2
-    container_name: ds-rocketmq-broker
     logging: *common-logging
     profiles: ["mq"]
     depends_on:
@@ -347,7 +337,6 @@ services:
     #    下面用 tmpfs 挂掉 /tmp：tmpfs 不产生持久卷、重启即清，
     #    正适合 dashboard 这种纯临时文件（Tomcat work 目录）的场景。
     image: apacherocketmq/rocketmq-dashboard:2.1.0
-    container_name: ds-rocketmq-dashboard
     logging: *common-logging
     profiles: ["mq"]
     # 显式用 tmpfs 覆盖镜像的 VOLUME /tmp，避免生成匿名卷
@@ -372,7 +361,6 @@ services:
     # ✅ 已实测。钉 8.15.3：与 study/java-study 12-beyond/04 笔记同源。
     # 堆给 1g 是实测下限（-Xms512m 启动即被 JVM 拒绝），必须 -Xms1g -Xmx1g。
     image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
-    container_name: ds-elasticsearch
     logging: *common-logging
     profiles: ["search"]
     ports:
@@ -392,12 +380,11 @@ services:
       retries: 15
       start_period: 60s
     volumes:
-      - ds-es-data:/usr/share/elasticsearch/data
+      - es-data:/usr/share/elasticsearch/data
 
   kibana:
     # ✅ 已实测。版本必须与 ES 一致
     image: docker.elastic.co/kibana/kibana:8.15.3
-    container_name: ds-kibana
     logging: *common-logging
     profiles: ["search"]
     depends_on:
@@ -433,7 +420,6 @@ services:
     #   7091 = 控制台(HTTP)，容器内 localhost:7091 可直接访问；
     #          想从浏览器访问可临时加端口映射 "7091:7091"。
     image: seataio/seata-server:2.0.0
-    container_name: ds-seata
     logging: *common-logging
     profiles: ["tx"]
     ports:
@@ -453,7 +439,7 @@ services:
       retries: 8
       start_period: 40s
     volumes:
-      - ds-seata-data:/seata-server/data
+      - seata-data:/seata-server/data
 
   # ============================================================
   # 可观测性 (profile: observe)
@@ -462,7 +448,6 @@ services:
   prometheus:
     # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v3.15.0
     image: prom/prometheus:v3.15.0
-    container_name: ds-prometheus
     logging: *common-logging
     profiles: ["observe"]
     ports:
@@ -472,12 +457,11 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ds-prometheus-data:/prometheus
+      - prometheus-data:/prometheus
 
   grafana:
     # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v13.2.3（去掉 v 前缀）
     image: grafana/grafana:13.2.3
-    container_name: ds-grafana
     logging: *common-logging
     profiles: ["observe"]
     depends_on:
@@ -490,7 +474,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?请在 .env 中设置 GRAFANA_ADMIN_PASSWORD}
     mem_limit: 512m
     volumes:
-      - ds-grafana-data:/var/lib/grafana
+      - grafana-data:/var/lib/grafana
 
   # ============================================================
   # 对象存储 (S3 兼容) —— MinIO 与 RustFS 二选一，各自一个 profile
@@ -501,7 +485,6 @@ services:
     #    保留官方 entrypoint + MINIO_* 变量 + /data 与 /minio/health/live。
     #    tag 取自本机镜像 label（RELEASE.2026-08-04T00-00-00Z）
     image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
-    container_name: ds-minio
     logging: *common-logging
     profiles: ["minio"]
     ports:
@@ -521,7 +504,7 @@ services:
       retries: 10
       start_period: 20s
     volumes:
-      - ds-minio-data:/data
+      - minio-data:/data
 
   rustfs:
     # ✅ 已实测。tag 取自本机镜像 label（version=v1.0.1）。
@@ -529,7 +512,6 @@ services:
     #    （踩过：写 v1.0.1 会报 not found，label 里的 v 只是版本号写法）。
     # 宿主机 9000 被 Portainer 占用，故用 19000/19001；容器内仍是 9000/9001
     image: rustfs/rustfs:1.0.1
-    container_name: ds-rustfs
     logging: *common-logging
     profiles: ["rustfs"]
     ports:
@@ -548,8 +530,8 @@ services:
       retries: 10
       start_period: 20s
     volumes:
-      - ds-rustfs-data:/data
-      - ds-rustfs-logs:/logs
+      - rustfs-data:/data
+      - rustfs-logs:/logs
 
   # ============================================================
   # 反向代理 / 静态服务 (profile: web)
@@ -559,7 +541,6 @@ services:
   nginx:
     # ✅ tag 已实测可拉（2026-10-05），取自本机镜像 NGINX_VERSION（1.31.6）
     image: nginx:1.31.6
-    container_name: ds-nginx
     logging: *common-logging
     profiles: ["web"]
     ports:
@@ -584,7 +565,6 @@ services:
     # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release 2.45.1
         # 注意：挂载 docker.sock 等于把宿主机 root 权限交给容器，仅本机开发用
     image: portainer/portainer-ce:2.45.1
-    container_name: ds-portainer
     logging: *common-logging
     profiles: ["admin"]
     ports:
@@ -595,14 +575,13 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ds-portainer-data:/data
+      - portainer-data:/data
 
   adminer:
     # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v6.1.1
         # 通用 Web 数据库客户端，支持 MySQL / PostgreSQL 等；
     # 连接信息在页面填（主机填服务名 mysql / postgres，或 localhost）
     image: adminer:6.1.1
-    container_name: ds-adminer
     logging: *common-logging
     profiles: ["admin"]
     ports:
@@ -619,7 +598,6 @@ services:
     #   纯管理台，版本漂移不影响项目行为。
     #   要钉版：https://hub.docker.com/r/redis/redisinsight/tags
     image: redis/redisinsight:latest
-    container_name: ds-redisinsight
     logging: *common-logging
     profiles: ["admin"]
     ports:
@@ -628,7 +606,7 @@ services:
     environment:
       TZ: Asia/Shanghai
     volumes:
-      - ds-redisinsight-data:/db
+      - redisinsight-data:/db
 
   mongo-express:
     # ✅ tag 已实测可拉（2026-10-05），取自 GitHub release v1.0.2（上游最新是 rc-4，不取预发布）
@@ -638,7 +616,6 @@ services:
     #   `mongo-express depends on undefined service "mongodb"`。
     # 所以「谁依赖谁就放同一组」，让每个 profile 自身可独立启动。
     image: mongo-express:1.0.2
-    container_name: ds-mongo-express
     logging: *common-logging
     profiles: ["db"]
     depends_on:
@@ -656,28 +633,28 @@ services:
 
 volumes:
   # 默认栈
-  ds-mysql-data:
-  ds-redis-data:
+  mysql-data:
+  redis-data:
   # db
-  ds-postgres-data:
-  ds-mongo-data:
-  ds-mongo-configdb:
+  postgres-data:
+  mongo-data:
+  mongo-configdb:
   # nacos
-  ds-nacos-data:
+  nacos-data:
   # mq
-  ds-rabbitmq-data:
-  ds-kafka-data:
+  rabbitmq-data:
+  kafka-data:
   # search
-  ds-es-data:
+  es-data:
   # observe
-  ds-prometheus-data:
-  ds-grafana-data:
+  prometheus-data:
+  grafana-data:
   # 对象存储（二选一，按需用 make clean 收拾）
-  ds-minio-data:
-  ds-rustfs-data:
-  ds-rustfs-logs:
+  minio-data:
+  rustfs-data:
+  rustfs-logs:
   # tx
-  ds-seata-data:
+  seata-data:
   # admin
-  ds-redisinsight-data:
-  ds-portainer-data:
+  redisinsight-data:
+  portainer-data:

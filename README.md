@@ -1,4 +1,4 @@
-# devstack
+# dev-infra
 
 通用 Java 开发中间件栈。不隶属于任何项目，纯本机基础设施——工具链（JDK / Maven）仍留在本机。
 
@@ -87,7 +87,7 @@ make validate           # 校验配置语法 + 弱密码检测
 
 - 密码等敏感配置在 `.env`（已 gitignore），模板是 `.env.example`（会提交）。
 - compose 里标了 `:?` 的变量是**必填**，缺了会直接报错而不是静默用空值。
-- **不要在 `.env` 里写 `COMPOSE_PROJECT_NAME`**：项目名由 `compose.yaml` 顶层的 `name: devstack` 决定，而 `.env` 里的 `COMPOSE_PROJECT_NAME` 优先级更高，两处不一致会让卷前缀悄悄改名（表现为「数据卷找不到 / 凭空多出一堆空卷」）。
+- **不要在 `.env` 里写 `COMPOSE_PROJECT_NAME`**：项目名由 `compose.yaml` 顶层的 `name: dev-infra` 决定，而 `.env` 里的 `COMPOSE_PROJECT_NAME` 优先级更高，两处不一致会让卷前缀悄悄改名（表现为「数据卷找不到 / 凭空多出一堆空卷」）。
 - 不设 `restart` 策略：Docker Desktop 重启后不自动拉起，按需 `make up`。
 - `mem_limit` 是防单个服务吃满内存的上限，按本机内存调。
 - 日志已配轮转（`10m × 3`），不会无限增长。

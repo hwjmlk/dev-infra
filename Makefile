@@ -1,4 +1,4 @@
-# devstack Makefile —— 封装常用操作，免背 profile 组合
+# dev-infra Makefile —— 封装常用操作，免背 profile 组合
 # shellcheck shell=sh disable=SC2034
 #
 # 配方里的 for 循环不写 @ 前缀：避免 shellcheck 解析 Makefile 时报 SC1089 误报。
@@ -28,7 +28,7 @@ SVC := $(S)
 
 help: ## 显示本帮助
 	@echo ""
-	@echo "  devstack —— 通用 Java 开发中间件栈"
+	@echo "  dev-infra —— 通用 Java 开发中间件栈"
 	@echo ""
 	@echo "  启动"
 	@echo "    make up            默认栈 (MySQL + Redis)"
