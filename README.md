@@ -81,7 +81,7 @@ Boot 3↔4 的差异在**客户端库版本**（由各项目自己的依赖管�
 
 实测结论（全部服务均已验证可正常响应）：
 
-```
+```text
 postgres   pg_isready -> accepting connections      mongodb   ping -> 1
 nginx      nginx -t -> successful                   seata      控制台 7091 -> 200
 minio      /minio/health/live -> alive              nacos      /nacos/ -> 200
@@ -99,6 +99,7 @@ rocketmq   broker 注册到 namesrv 成功rocketmq-dashboard / -> 200
 > 想全开请在 Docker Desktop 里调高内存上限。
 
 > **两个镜像命名坑（都踩过）**：
+>
 > 1. **label里的版本号 ≠ Docker tag 名**。rustfs 镜像 label 写 `version=v1.0.1`，
 >    但 Hub 上 tag 是 `1.0.1`，写 `v1.0.1` 报 `not found`。
 > 2. **仓库名也会变**。RedisInsight 官方镜像已迁到 `redis/redisinsight`，
@@ -122,7 +123,6 @@ rocketmq   broker 注册到 namesrv 成功rocketmq-dashboard / -> 200
 3. **dashboard 容器内监听 8082 而非镜像 EXPOSE 的 8080**。实测日志
    `Tomcat started on port 8082`，容器内 curl 8080 返回 000。
    所以映射要写 `:8082`，写 `:8080` 连不上。
-
 
 ## 常用操作
 
@@ -152,7 +152,7 @@ make validate           # 校验配置 + 检查必填变量
 
 ## 文件
 
-```
+```text
 compose.yaml     编排文件（唯一）
 Makefile         命令封装
 .env             真实密码（gitignore）

@@ -1,8 +1,26 @@
 # ============================================================
-# devstack —— 通用 Java 开发中间件栈（项目外独立栈，不隶属于任何项目）
+# devstack —— 通用 Java 开发中间件栈（独立于单一项目仓库，但作为本机统一中间件栈被多个项目共用）
 #
 # 定位：用 Docker 提供 Java 后端常用的「基础设施 / 中间件」，
-#       工具链（JDK / Maven）仍留在本机。
+#       工具链（JDK / Maven）仍留在本机，容器只跑中间件。
+#
+# ---------- 运行环境（本栈只面向「本机本地开发」）----------
+#   - 目标环境：macOS + Docker Desktop / OrbStack，不是 CI，也不是生产。
+#   - 工具链在本机：JDK / Maven 由 mise 等管理，不进容器；容器仅承载中间件。
+#   - 需 .env：敏感配置（密码 / token）在 .env（已 gitignore），从 .env.example 复制后填写。
+#   - 网络模型：本机直接运行的应用用 `localhost:<port>` 连已发布端口；容器间用服务名
+#     （mysql / redis / kafka …）互访。跨 compose 项目要互通时，改用 localhost 端口即可。
+#   - 生命周期：不设 restart（默认 no），Docker 重启后不自动拉起，按需 `make up` / `make down`。
+#
+# ---------- 与 java-study 等项目的绑定（为什么会有两套编排）----------
+#   - 本栈是「作者实测全量栈」：覆盖 MQ / Nacos / ES / Seata 等，用于实测
+#     java-study 的 todo-api 与各阶段示例——应用用 ./mvnw spring-boot:run 在本机起，
+#     连本栈发布到 localhost 的 3306 / 6379 等端口。
+#   - java-study 读者视角另有精简栈 `todo-api/compose.yml`（正文只写这个）：
+#     它自带 mysql / redis，走自己的 compose 网络，与本栈是两套独立网络、互不干扰；
+#     但若同时把两者都发布到本机 3306 / 6379，会端口冲突——只跑一套即可。
+#   - 优先级：读者学 java-study 用项目内精简栈足够；本栈给作者做全量集成实测。
+#   - 也适用于其它任意 Java 项目：只要应用在本机跑、连 localhost 端口，或容器化后共享网络。
 #
 # ---------- 快速开始（推荐用 Makefile，不必背 profile 组合）----------
 #   make up          启动默认栈（MySQL + Redis），最常用
