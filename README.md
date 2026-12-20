@@ -27,7 +27,7 @@ make help               # 看全部命令
 | `tx` | Seata 2.6.0 | `make up P="tx"` |
 | `observe` | Prometheus / Grafana | `make up P="observe"` |
 | `minio` | Silo（原 MinIO，S3） | `make up P="minio"` |
-| `rustfs` | RustFS（S3，与 MinIO 二选一） | `make up P="rustfs"` |
+| `rustfs` | RustFS（S3，与 Silo 二选一） | `make up P="rustfs"` |
 | `web` | Nginx | `make up P="web"` |
 | `admin` | Portainer / Adminer / RedisInsight | `make up P="admin"` |
 
@@ -61,7 +61,7 @@ make help               # 看全部命令
 | Seata RPC | `${SEATA_PORT:-8091}` | Netty RPC + HTTP 同端口（2.4+ 已无独立控制台） |
 | Prometheus | `${PROMETHEUS_PORT:-9099}` | http://localhost:9099 |
 | Grafana | `${GRAFANA_PORT:-3000}` | http://localhost:3000 |
-| MinIO API / 控制台 | 19090 / 19091 | http://localhost:19091 |
+| Silo(原 MinIO) API / 控制台 | 19090 / 19091 | http://localhost:19091 |
 | RustFS API / 控制台 | 19000 / 19001 | http://localhost:19001 |
 | Nginx | `${NGINX_PORT:-8080}` | http://localhost:8080 |
 | Portainer | `${PORTAINER_PORT:-9000}` | http://localhost:9000 |
@@ -93,7 +93,7 @@ make validate           # 校验配置语法 + 弱密码检测
 - 日志已配轮转（`10m × 3`），不会无限增长。
 - 端口左边宿主机、右边容器内标准端口；容器间用服务名互访（`mysql:3306`）。
 - 与项目内的 `docker-compose.dev.yml` 可能抢 3306/6379，用本栈前先停那个。
-- MinIO 与 RustFS **二选一**，别同时开。
+- Silo 与 RustFS **二选一**，别同时开。
 
 ## 文件
 
@@ -124,15 +124,19 @@ config/rocketmq/    RocketMQ broker.conf
 | Boot 3.5（SCA 2025.0.0.0） | nacos-client 3.x / seata 2.5.0 | Nacos 3.3.1 / Seata 2.6.0 ✅ |
 | Boot 4.0（SCA 2025.1.0.0） | nacos-client 3.x / seata 2.5.0 | Nacos 3.3.1 / Seata 2.6.0 ✅ |
 
-**Seata 版本要求（2026-12-20 实测）**：
-- 两个主流 SCA 分支（2025.0.0.0 / 2025.1.0.0）都钉 **seata 2.5.0** 客户端；本栈服务端用 **2.6.0**。
-- 官方口径是「客户端与服务端版本保持一致」，但实测 2.x 内部跨 minor 双向兼容：
-  2.5.0 / 2.6.0 客户端连 2.5.0 / 2.6.0 服务端，**4 种组合都注册成功且全局事务 begin/commit 通过**。
-- 用真实 Spring Boot 应用（Boot 3.5 + SCA 2025.0 和 Boot 4.0 + SCA 2025.1，各带 seata starter）
-  实测：TM 注册 `register TM success`、服务端分配 XID、commit 成功。
-- 注意 groupId 变迁：2.0 之前是 `io.seata`，进入 Apache 孵化器后是 `org.apache.seata`。
-- **2.4+ 重要变化**：7091 控制台已移除（独立到 apache/seata-naming-server），HTTP API 合并进 8091；
-  8091 是 Netty RPC + HTTP 复用，用浏览器直接访问会看到 404（不是故障）。
+**Seata 版本**：两个主流 SCA 分支都钉 **seata 2.5.0** 客户端，本栈服务端用 **2.6.0**。
+官方口径是「两端版本一致」，但实测 2.x 跨 minor 双向兼容（用真实 Spring Boot 应用 + seata starter，
+TM 注册、服务端分配 XID、全局事务 commit 全通过），无需为 Boot 3 / 4 各起一套：
+
+| 客户端 | 服务端 2.5.0 | 服务端 2.6.0（本栈） |
+| ------ | ------------ | -------------------- |
+| Boot 3.5 + SCA 2025.0（seata 2.5.0） | ✅ | ✅ |
+| Boot 4.0 + SCA 2025.1（seata 2.5.0） | ✅ | ✅ |
+| Boot 4.0 + 显式 seata 2.6.0 | ✅ | ✅ |
+| 裸 seata-all 2.0.0 客户端 | ✅ | ✅ |
+
+其他注意：groupId 从 `io.seata` 变为 `org.apache.seata`（2.0 前后）；2.4+ 移除 7091 控制台，
+HTTP API 合并进 8091（Netty RPC 复用，浏览器直接访问返回 404 属正常）。
 
 ### 版本策略
 
@@ -177,19 +181,7 @@ portainer / adminer / redisinsight 均 200
 > **本机装不下全量**：全部服务 `mem_limit` 合计 **18.75GB**，而本机 Docker VM（Kiri）只有 **7.8GB**，
 > 同时开必被OOM Kill。所以验证是**分 6 批**做的
 > （默认 / db / nacos / mq / search+tx / observe+对象存储+web+admin），每批起完验证→关闭→下一批。
-> 想全开请在 Docker Desktop 里调高内存上限。
-
-**Spring Boot 3 / 4 × Seata 兼容性实测矩阵**（真实 Spring Boot 应用 + seata starter，非探活）：
-
-| 客户端 | 服务端 2.5.0 | 服务端 2.6.0（本栈） |
-| ------ | ------------ | -------------------- |
-| Boot 3.5 + SCA 2025.0（seata 2.5.0） | ✅ XID 分配 + commit | ✅ XID 分配 + commit |
-| Boot 4.0 + SCA 2025.1（seata 2.5.0） | ✅ | ✅ |
-| Boot 4.0 + 显式 seata 2.6.0 | ✅ | ✅ |
-| 裸 seata-all 2.0.0 客户端 | ✅ | ✅ |
-
-结论：2.x 同系列跨 minor 双向兼容，无需为 Boot 3 / Boot 4 各起一套 Seata。
-实测要求：Java 17/21（Java 25 会让 Boot 3.5 的组件扫描报 R2DBC 类缺失），`@SpringBootApplication` 需放在有 package 的类上。
+> 想全开请在 Kiri / Docker Desktop 里调高内存上限。
 
 > **两个镜像命名坑（都踩过）**：
 >
@@ -203,20 +195,7 @@ portainer / adminer / redisinsight 均 200
 > `not found` / `manifest unknown` / `does not exist` / `access denied` = 引用写错；
 > `Bad Gateway` / `timeout` = 网络问题，**不代表 tag 不存在**。
 
-### RocketMQ 的三个坑（排查花了不少时间）
+### RocketMQ 踩坑记录
 
-1. **挂store 卷会让broker 必定exit 255**。日志末尾是
-   `NullPointerException at ScheduleMessageService.configFilePath`。
-   用 `docker run` 二分定位（唯一变量=挂不挂 store 卷）：
-   挂 → 必崩，**且与 broker.conf 内容无关**（连镜像自带的纯 6 项配置也一样崩）；
-   不挂 → `boot success` 且能注册到 namesrv。故 compose 里**故意不挂** store 卷。
-2. **`command` 必须用官方关键字**。镜像 `ENTRYPOINT=./docker-entrypoint.sh` 按第一个参数分派：
-   `$1 == nameserver|broker|controller` → exec 对应脚本；否则 → `exec "$@"`。
-   写 `sh mqbroker ...` 会落到 else 分支、绕过官方配置加载路径。
-3. **dashboard 容器内监听 8082 而非镜像 EXPOSE 的 8080**。实测日志
-   `Tomcat started on port 8082`，容器内 curl 8080 返回 000。
-   所以映射要写 `:8082`，写 `:8080` 连不上。
-4. **brokerIP1 不能写 docker-mac-net.local**（2026-12-20 实测）：
-   该 DNS 名只在 Docker Desktop VM 内注册，OrbStack/Kiri 容器内解析失败（rc=6），
-   表现为 broker 注册成功但发消息全部 `RemotingConnectException`。
-   改用 `host.docker.internal`（容器/宿主机都解析），实测 Producer 全部 SEND_OK。
+详见 `compose.yaml` 的 rocketmq 服务注释（command 关键字、不挂 store 卷、dashboard 8082、
+brokerIP1 用 host.docker.internal）——都是实测踩坑，结论与配置同址，避免两处维护。

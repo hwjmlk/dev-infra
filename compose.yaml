@@ -18,7 +18,7 @@ name: dev-infra
 x-env: &common-env
   TZ: Asia/Shanghai
 
-# 日志轮转：防止 json 日志无限增长撑爆磁盘（默认无限制很容易出事）
+# 日志轮转：防 json 日志无限增长撑爆磁盘
 x-logging: &common-logging
   driver: json-file
   options:
@@ -127,7 +127,7 @@ services:
   # ============================================================
 
   nacos:
-    # ✅ 已实测。Nacos 3.x 强制要求鉴权配置，缺了启动即 exit 255。
+    # Nacos 3.x 强制鉴权，缺了启动即 exit 255。
     # 注意 3.2+ 服务端已不兼容 nacos-client 1.x，但 Boot 3+ 用的是 2.x/3.x，不受影响。
     image: nacos/nacos-server:v3.3.1
     logging: *common-logging
@@ -145,7 +145,7 @@ services:
       NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:-serverIdentity}
       NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-security}
     mem_limit: 1g
-    #探活用9848(gRPC 端口，容器内自带 bash，用 /dev/tcp 判端口通不通)。
+    # 探活用 9848(gRPC)：容器内自带 bash，用 /dev/tcp 判端口通不通。
     # 不用 8848 的 HTTP：Nacos 3.x 控制台需鉴权，未登录会返回 302/401，
     # 拿 HTTP 状态码当健康判据不可靠。
     healthcheck:
@@ -160,19 +160,14 @@ services:
   # ============================================================
   # 消息队列 (profile: mq)
   #
-  # ⚠️ RocketMQ 的 command 必须用官方约定的关键字（nameserver / broker），
-  #    **不能写成 `sh mqbroker`**。镜像的 ENTRYPOINT 是 ./docker-entrypoint.sh，
-  #    它按第一个参数分派：
-  #      $1 == nameserver|broker|controller  → exec 对应的 mq* 脚本
-  #      其它                                  → exec "$@"（原样执行你给的东西）
-  #    传 `sh mqbroker ...` 会落到 else 分支，绕过官方的配置加载路径，
-  #    症状是 broker 启动即exit 255，日志末尾是
-  #    `NullPointerException at ScheduleMessageService.configFilePath`。
-  #    （踩过，排查了很久才定位到是 entrypoint 分派问题，不是配置文件写错。）
+  # ⚠️ RocketMQ command 必须用官方关键字（nameserver / broker），不能写 `sh mqbroker`。
+  #    镜像 ENTRYPOINT 按 $1 分派：nameserver|broker|controller → exec 对应脚本，
+  #    其它 → exec "$@"。写错会绕过配置加载路径，broker 启动即 exit 255
+  #    （ScheduleMessageService.configFilePath NPE，排查很久才定位是 entrypoint 问题）。
   # ============================================================
 
   rabbitmq:
-    # ✅ 已实测。4.x 起 tag 是 `4-management`（不再有 -alpine 变体）
+    # 4.x 起 tag 是 `4-management`（不再有 -alpine 变体）
     image: rabbitmq:4.4-management
     logging: *common-logging
     profiles: ["mq"]
@@ -194,20 +189,15 @@ services:
       - rabbitmq-data:/var/lib/rabbitmq
 
   kafka:
-    # ✅ 已实测。4.x 只支持 KRaft（ZooKeeper 已在 4.0 彻底移除），换 KRAFT 必须换镜像：
+    # 4.x 只支持 KRaft（ZK 已在 4.0 移除），换 KRaft 必须换镜像：
     #    Confluent 的 cp-kafka 最高只到 7.6（内含 Kafka 3.6，仍是 ZK 模式）。
     #
-    # ⚠️ 四个容易踩的点（本机实测踩过）：
-    #  1) KAFKA_CONTROLLER_QUORUM_VOTERS 里的主机名必须是**容器服务名**（kafka），
-    #     写 localhost 会让 Raft 卡在 ProspectiveState 选不出 leader，
-    #     症状是 broker 起来了但建 topic / listNodes 全部 TimeoutException。
-    #  2) KAFKA_ADVERTISED_LISTENERS 要**同时**给出内网（kafka:29092，给 kafka-ui 连）
-    #     和宿主机（localhost:9092，给宿主机上的 Java 应用连）两个名字。
-    #  3) KAFKA_LISTENERS 里 CONTROLLER(9093) 与 PLAINTEXT(9092) 都要有，缺一个选不了主。
-    #  4) KAFKA_CLUSTER_ID 必须**显式写死**：不写时镜像每次启动临时 random-uuid 一个，
-    #     首次没问题，但只要卷里已有 meta.properties，下次重启就报
-    #     Invalid cluster.id in: /var/lib/kafka/data/meta.properties 并退出(1)
-    #     —— 表现是「第一次能起，之后再也起不来」。写死后 format 幂等。
+    # ⚠️ 四个实测踩坑：
+    #  1) QUORUM_VOTERS 主机名必须是容器服务名 kafka；写 localhost 卡在选主，
+    #     症状是建 topic/listNodes 全部 TimeoutException。
+    #  2) ADVERTISED_LISTENERS 要同时给内网(kafka:29092)和宿主机(localhost:9092)两个名字。
+    #  3) LISTENERS 里 CONTROLLER(9093) 与 PLAINTEXT(9092) 都要有，缺一个选不了主。
+    #  4) CLUSTER_ID 必须写死：否则第二次启动卷里 meta.properties 冲突，直接 exit 1。
     image: apache/kafka:4.3.2
     logging: *common-logging
     profiles: ["mq"]
@@ -249,7 +239,7 @@ services:
       start_period: 40s
 
   kafka-ui:
-    # ✅ kafbat/kafka-ui：原 provectuslabs 官方已停更，迁到社区维护（环境变量兼容）
+    # 原 provectuslabs 已停更，迁到 kafbat 社区（环境变量兼容）
     image: kafbat/kafka-ui:v1.5.1
     logging: *common-logging
     profiles: ["mq"]
@@ -266,7 +256,6 @@ services:
     mem_limit: 512m
 
   rocketmq-namesrv:
-    # ✅ 已实测
     image: apache/rocketmq:5.5.0
     logging: *common-logging
     profiles: ["mq"]
@@ -312,23 +301,14 @@ services:
       timeout: 5s
       retries: 8
       start_period: 40s
-    # ⚠️ 故意**不挂store 卷**。踩过的坑：一旦挂上/home/rocketmq/store，
-    #    broker 必定 exit 255，日志末尾是
-    #      NullPointerException at ScheduleMessageService.configFilePath
-    #      at ConfigManager.persist → BrokerController.shutdownBasicService
-    #    用 docker run 做过二分定位（唯一变量=挂不挂 store 卷）：
-    #      挂 store 卷  → 必崩，**且与broker.conf 内容无关**
-    #        （连镜像自带的纯 6 项配置、零自定义也一样崩）
-    #      不挂 store 卷 → boot success，且能正常注册到 namesrv
-    #    即「挂载点存在 ≠ 配置已声明」不成立，这个版本的 RocketMQ 在
-    #    store 目录被 volume 挂载后初始化异常。本地开发数据留在容器可写层即可，
-    #    `make down` 后就没了，要重来再起——本地调试本来也不需要持久化。
-    #    若确实需要持久化，先别挂这个卷，另行验证后再加。
+    # ⚠️ 故意不挂 store 卷：一旦挂上 /home/rocketmq/store，broker 必 exit 255
+    #    （ScheduleMessageService.configFilePath NPE，与 broker.conf 内容无关，
+    #     docker run 二分定位过）。不挂则 boot success 并注册到 namesrv。
+    #    本地开发数据留在容器可写层，make down 即失——调试不需要持久化。
     volumes:
       - ./config/rocketmq/broker.conf:/home/rocketmq/conf/broker.conf:ro
 
   rocketmq-dashboard:
-    # ✅ 已实测
     # ⚠️ 容器内实际监听 **8082**，不是镜像 EXPOSE 的 8080（实测：日志
     #    `Tomcat started on port 8082 (http)`，容器内 curl 8080 返回 000）。
     #    所以宿主机 8082 要映射到**容器 8082**，写成 :8080 会 404/连不上。
@@ -356,11 +336,9 @@ services:
 
   # ============================================================
   # 搜索 (profile: search)
-  # ES 与 Kibana 版本号必须完全一致，否则连不上
   # ============================================================
 
   elasticsearch:
-    # ✅ 已实测。ES 与 Kibana 版本必须完全一致。
     # 堆给 1g 是实测下限（-Xms512m 启动即被 JVM 拒绝），必须 -Xms1g -Xmx1g。
     image: docker.elastic.co/elasticsearch/elasticsearch:9.2.3
     logging: *common-logging
@@ -385,7 +363,6 @@ services:
       - es-data:/usr/share/elasticsearch/data
 
   kibana:
-    # ✅ 已实测。版本必须与 ES 一致
     image: docker.elastic.co/kibana/kibana:9.2.3
     logging: *common-logging
     profiles: ["search"]
@@ -433,7 +410,6 @@ services:
   # ============================================================
 
   prometheus:
-    # ✅ 已实测
     image: prom/prometheus:v3.17.0
     logging: *common-logging
     profiles: ["observe"]
@@ -447,7 +423,6 @@ services:
       - prometheus-data:/prometheus
 
   grafana:
-    # ✅ 已实测
     image: grafana/grafana:13.4.0
     logging: *common-logging
     profiles: ["observe"]
@@ -468,9 +443,8 @@ services:
   # ============================================================
 
   minio:
-    # ✅ 已实测。官方 minio/minio 已下架（403），社区版 pgsty/silo（原 pgsty/minio 改名）。
-    #    保留官方 entrypoint + MINIO_* 变量 + /data 与 /minio/health/live。
-    #    tag 取自本机镜像 label（RELEASE.2026-08-04T00-00-00Z）
+    # 官方 minio/minio 已下架（403），社区版 pgsty/silo（原 pgsty/minio 改名）。
+    # 保留官方 entrypoint + MINIO_* 变量 + /minio/health/live。
     image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z
     logging: *common-logging
     profiles: ["minio"]
@@ -494,7 +468,7 @@ services:
       - minio-data:/data
 
   rustfs:
-    # ✅ 已实测。Docker Hub tag 名不带 v 前缀（写 v1.0.7 会报 not found）。
+    # Docker Hub tag 名不带 v 前缀（写 v1.0.7 会报 not found）。
     # 宿主机 9000 被 Portainer 占用，故用 19000/19001；容器内仍是 9000/9001
     image: rustfs/rustfs:1.0.7
     logging: *common-logging
@@ -524,7 +498,6 @@ services:
   # ============================================================
 
   nginx:
-    # ✅ 已实测
     image: nginx:1.31.11
     logging: *common-logging
     profiles: ["web"]
@@ -547,8 +520,7 @@ services:
   # ============================================================
 
   portainer:
-    # ✅ 已实测（LTS tag）
-        # 注意：挂载 docker.sock 等于把宿主机 root 权限交给容器，仅本机开发用
+    # 挂载 docker.sock 等于把宿主机 root 权限交给容器，仅本机开发用
     image: portainer/portainer-ce:2.45.6
     logging: *common-logging
     profiles: ["admin"]
@@ -563,9 +535,7 @@ services:
       - portainer-data:/data
 
   adminer:
-    # ✅ 已实测
-        # 通用 Web 数据库客户端，支持 MySQL / PostgreSQL 等；
-    # 连接信息在页面填（主机填服务名 mysql / postgres，或 localhost）
+    # 通用 Web 数据库客户端（MySQL/PostgreSQL 等），连接信息在页面填。
     image: adminer:6.3.2
     logging: *common-logging
     profiles: ["admin"]
@@ -576,12 +546,8 @@ services:
       TZ: Asia/Shanghai
 
   redisinsight:
-    # ✅ 已实测。**仓库名是 redis/redisinsight**——
-    #   踩过：官方镜像已迁到 redis 组织下，写成 redisinsight/redisinsight 会报
-    #   `pull access denied ... repository does not exist`（不是 tag 问题，是仓库名问题）。
-    #   版本保持 latest：上游 GitHub 仓库改名，releases API 取不到版本号；
-    #   纯管理台，版本漂移不影响项目行为。
-    #   要钉版：https://hub.docker.com/r/redis/redisinsight/tags
+    # 仓库名是 redis/redisinsight（写 redisinsight/redisinsight 会 pull access denied）。
+    # 纯管理台，版本漂移不影响项目行为，故用 latest。
     image: redis/redisinsight:latest
     logging: *common-logging
     profiles: ["admin"]
@@ -594,12 +560,8 @@ services:
       - redisinsight-data:/db
 
   mongo-express:
-    # ✅ 已实测（官方镜像已标记 DEPRECATED，无更新版本）
-        # 归在 db 组而不是 admin 组：它 depends_on mongodb，而 mongodb 在 db 组。
-    # compose 不会因为本服务横跨多组就自动激活依赖所在组 —— 踩过：
-    # 写 profiles:["admin","db"] 后，只开 admin 仍报
-    #   `mongo-express depends on undefined service "mongodb"`。
-    # 所以「谁依赖谁就放同一组」，让每个 profile 自身可独立启动。
+    # 归 db 组（depends_on mongodb）：compose 不会因服务横跨多组就激活依赖所在组，
+    # 写 profiles:["admin","db"] 后只开 admin 会报 depends on undefined service。
     image: mongo-express:1.0.2
     logging: *common-logging
     profiles: ["db"]
