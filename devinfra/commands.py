@@ -1,4 +1,4 @@
-"""High-level CLI commands and output formatting."""
+"""子命令实现与输出格式化。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shlex
+import sys
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -28,7 +29,9 @@ from .checks import (
 )
 from .docker_cli import (
     compose,
+    compose_services,
     compose_up_cmd,
+    placeholder_env,
     project_containers,
     run_cmd,
     running_services,
@@ -79,18 +82,16 @@ def endpoints(facts: Facts, catalog: Catalog, name: str,
     if meta is not None and meta.uri:
         port = None
         if meta.uri_container_port is not None:
-            port = next((p for p in svc.ports
-                         if p.container == meta.uri_container_port), None)
+            port = svc.find_port(container=meta.uri_container_port)
         elif meta.uri_port_var:
-            port = next((p for p in svc.ports
-                         if p.host_var == meta.uri_port_var), None)
+            port = svc.find_port(host_var=meta.uri_port_var)
         else:
             port = svc.ports[0] if svc.ports else None
         if port is not None:
             out.append(("uri", f"{meta.uri}{host}:{port.host}"))
             used.add(port.container)
     if meta is not None and meta.ui is not None:
-        ui = next((p for p in svc.ports if p.host_var == meta.ui.port_var), None)
+        ui = svc.find_port(host_var=meta.ui.port_var)
         if ui is not None:
             path = "" if meta.ui.path == "/" else meta.ui.path
             out.append(("ui", f"http://{host}:{ui.host}{path}"))
@@ -112,7 +113,7 @@ def endpoint_lines(facts: Facts, catalog: Catalog, names: list[str],
     return lines
 
 
-def _print_results(results: list[CheckResult]) -> bool:
+def print_results(results: list[CheckResult]) -> bool:
     ok = True
     for res in results:
         if res.status == "FAIL":
@@ -159,42 +160,52 @@ def do_up(root: Path, facts: Facts, env: Env, catalog: Catalog,
         print(line)
 
 
-def do_down(root: Path, facts: Facts, catalog: Catalog,
-            targets: list[str] | None, force: bool = False,
-            compose_env: dict[str, str] | None = None) -> None:
+def _teardown(root: Path, facts: Facts, catalog: Catalog,
+              targets: list[str] | None, force: bool,
+              compose_env: dict[str, str] | None, *,
+              action: str, verb: str, whole_msg: str,
+              per_service_action: list[str]) -> None:
+    """down/stop 的共享形状：整栈分支、反向依赖保护、按选择执行。
+
+    down 无目标时用 `down --remove-orphans`；有目标时按服务用
+    per_service_action（down 用 rm -sf，stop 用 stop）。
+    """
     if not targets:
-        compose(root, ["down", "--remove-orphans"], profiles=["*"],
-                capture=False, check=True, env=compose_env)
-        print("已停止并移除项目全部容器与网络（数据卷保留）")
+        args = [action]
+        if action == "down":
+            args.append("--remove-orphans")
+        compose(root, args, profiles=["*"], capture=False, check=True,
+                env=compose_env)
+        print(whole_msg)
         return
     selected, _ = resolve_targets(facts, catalog, targets)
     dependents = facts.reverse_dependents(
         selected, running_services(facts.project, strict=False))
     if dependents and not force:
-        raise DevError("以下运行中服务依赖将被移除的服务：" + ", ".join(dependents)
-                       + "\n先停止它们，或加 --force 强制移除")
-    compose(root, ["rm", "-sf", *selected], profiles=["*"],
+        raise DevError("以下运行中服务依赖将被" + verb + "的服务："
+                       + ", ".join(dependents)
+                       + "\n先停止它们，或加 --force 强制" + verb)
+    compose(root, [*per_service_action, *selected], profiles=["*"],
             capture=False, check=True, env=compose_env)
-    print(f"已移除 {len(selected)} 个服务容器：{', '.join(selected)}")
+    print(f"已{verb} {len(selected)} 个服务：{', '.join(selected)}")
+
+
+def do_down(root: Path, facts: Facts, catalog: Catalog,
+            targets: list[str] | None, force: bool = False,
+            compose_env: dict[str, str] | None = None) -> None:
+    _teardown(root, facts, catalog, targets, force, compose_env,
+              action="down", verb="移除",
+              whole_msg="已停止并移除项目全部容器与网络（数据卷保留）",
+              per_service_action=["rm", "-sf"])
 
 
 def do_stop(root: Path, facts: Facts, catalog: Catalog,
             targets: list[str] | None, force: bool = False,
             compose_env: dict[str, str] | None = None) -> None:
-    if not targets:
-        compose(root, ["stop"], profiles=["*"], capture=False, check=True,
-                env=compose_env)
-        print("已停止项目全部容器（数据卷保留）")
-        return
-    selected, _ = resolve_targets(facts, catalog, targets)
-    dependents = facts.reverse_dependents(
-        selected, running_services(facts.project, strict=False))
-    if dependents and not force:
-        raise DevError("以下运行中服务依赖将被停止的服务：" + ", ".join(dependents)
-                       + "\n先停止它们，或加 --force 强制停止")
-    compose(root, ["stop", *selected], profiles=["*"], capture=False,
-            check=True, env=compose_env)
-    print(f"已停止 {len(selected)} 个服务：{', '.join(selected)}")
+    _teardown(root, facts, catalog, targets, force, compose_env,
+              action="stop", verb="停止",
+              whole_msg="已停止项目全部容器（数据卷保留）",
+              per_service_action=["stop"])
 
 
 def do_restart(root: Path, facts: Facts, services: list[str],
@@ -429,7 +440,7 @@ def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> in
 def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
               json_output: bool = False) -> int:
     results = check_runtime()
-    results += check_env_file(root, env, facts, catalog)
+    results += check_env_file(root, env, facts)
     results.append(CheckResult("compose 配置", "PASS",
                                f"{len(facts.services)} 个服务"))
     results += check_invariants(facts)
@@ -444,4 +455,73 @@ def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
             for r in results
         ], ensure_ascii=False, indent=2))
         return 0 if not any(r.status == "FAIL" for r in results) else 1
-    return 0 if _print_results(results) else 1
+    return 0 if print_results(results) else 1
+
+
+def run_exec(root: Path, service: str, raw_cmd: list[str]) -> int:
+    command = raw_cmd[1:] if raw_cmd and raw_cmd[0] == "--" else raw_cmd
+    if not command:
+        raise DevError("用法：./dev exec <服务> -- <命令...>")
+    compose_env = light_compose_env(root)
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    proc = compose(root, ["exec", "-it" if tty else "-T", service, *command],
+                   profiles=["*"], capture=False, check=False, env=compose_env)
+    if proc.returncode == 0:
+        return 0
+    known = compose_services(root, env=compose_env)
+    if known and service not in known:
+        raise DevError(f"未知服务：{service}；可用：{', '.join(sorted(known))}")
+    print(f"提示：{service} 可能未运行，或容器内命令退出码为 {proc.returncode}"
+          f"（先 ./dev ps 检查）", file=sys.stderr)
+    return proc.returncode
+
+
+def run_logs(root: Path, service: str, follow: bool, tail: int | None) -> int:
+    log_args = ["logs"]
+    if follow:
+        log_args.append("-f")
+    if tail is not None:
+        if tail < 0:
+            raise DevError("--tail 不能为负数")
+        log_args += ["--tail", str(tail)]
+    log_args.append(service)
+    compose_env = light_compose_env(root)
+    proc = compose(root, log_args, profiles=["*"], capture=False, check=False,
+                   env=compose_env)
+    if proc.returncode == 0:
+        return 0
+    known = compose_services(root, env=compose_env)
+    if known and service not in known:
+        raise DevError(f"未知服务：{service}；可用：{', '.join(sorted(known))}")
+    print(f"提示：{service} 可能未运行（先 ./dev ps 检查）", file=sys.stderr)
+    return proc.returncode
+
+
+def run_clean(root: Path, yes: bool) -> int:
+    if not yes:
+        print("⚠️  这会删除项目全部容器、网络与命名卷（MySQL/ES/Kafka 等数据不可逆）！")
+        try:
+            ans = input("确认继续？输入 yes: ")
+        except EOFError:
+            ans = ""
+        if ans.strip() != "yes":
+            print("已取消")
+            return 1
+    compose_env = light_compose_env(root)
+    compose(root, ["down", "-v", "--remove-orphans"], profiles=["*"],
+            capture=False, check=True, env=compose_env)
+    print("已清理全部容器、网络与数据卷")
+    return 0
+
+
+def light_compose_env(root: Path) -> dict[str, str] | None:
+    """只读/拆除命令用的占位 env：缺失密钥时以占位值填充进程环境。
+
+    独立小助手：读取 .env 判断必填密钥是否齐全，齐全则返回 None
+    （compose 直接用进程环境），缺失则返回占位 dict。
+    """
+    env = Env.load(root)
+    required = load_required(root)
+    if all(env.get(name) for name in required):
+        return None
+    return placeholder_env(root, required)

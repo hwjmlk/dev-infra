@@ -448,7 +448,7 @@ services:
     environment:
       <<: *common-env
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?请在 .env 中设置 MINIO_ROOT_PASSWORD（≥8位）}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?请在 .env 中设置 MINIO_ROOT_PASSWORD（≥12位）}
     command: server /data --console-address ":9001"
     volumes:
       - minio-data:/data

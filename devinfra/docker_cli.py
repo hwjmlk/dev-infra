@@ -1,4 +1,4 @@
-"""Docker/Compose process helpers with caching and batch port discovery."""
+"""Docker/Compose 进程调用：带缓存与批量端口发现。"""
 
 from __future__ import annotations
 
@@ -173,7 +173,7 @@ def _parse_lsof(stdout: str) -> dict[int, tuple[str, str]]:
 
 
 def list_listeners() -> dict[int, tuple[str, str]] | None:
-    """Return {port: (command, pid)} for all TCP listeners, or None if lsof unavailable."""
+    """返回 {端口: (命令, pid)} 全部 TCP 监听；lsof 不可用时返回 None。"""
     try:
         proc = subprocess.run(
             ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"],
@@ -196,13 +196,6 @@ def socket_listener(port: int) -> tuple[str, str] | None:
         sock.close()
 
 
-def lsof_listener(port: int) -> tuple[str, str] | None:
-    listeners = list_listeners()
-    if listeners is None:
-        return socket_listener(port)
-    return listeners.get(port)
-
-
 def docker_container_for_port(port: int) -> str | None:
     try:
         proc = subprocess.run(
@@ -219,10 +212,9 @@ def docker_container_for_port(port: int) -> str | None:
 
 def placeholder_env(root: Path,
                     required: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for compose commands that only need config interpolation.
+    """给只需配置插值的 compose 命令用的环境变量。
 
-    Used by teardown/read-only commands so a missing or incomplete .env does
-    not make it impossible to stop or inspect existing containers.
+    供拆除/只读命令使用：.env 缺失或不完整时也能停止、查看已有容器。
     """
     env = dict(os.environ)
     names = load_required(root) if required is None else required

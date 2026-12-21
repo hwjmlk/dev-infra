@@ -1,4 +1,4 @@
-"""Command-line entry point for dev-infra."""
+"""dev-infra 命令行入口：参数解析与命令分发。"""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from pathlib import Path
 
 from .catalog import Catalog, load_catalog
 from .checks import CheckResult, check_runtime
-from .docker_cli import compose, compose_services, placeholder_env
+from .docker_cli import compose, placeholder_env
 from .envfile import Env
 from .errors import DevError
 from .facts import Facts, load_facts, load_required
 
-# Command implementations live in commands.py; import the ones used below.
+# 命令实现集中在 commands.py，这里只做分发。
 from . import commands as cmd_mod
 
 
@@ -31,9 +31,14 @@ def _load_context(root: Path, env: Env) -> tuple[Facts, Catalog]:
     try:
         facts = load_facts(root)
     except DevError:
-        # Missing/blank required secrets make `compose config` fail. Retry with
-        # placeholder values so read-only commands and env checks still work.
-        facts = load_facts(root, extra_env=placeholder_env(root))
+        # 缺失/空密钥会让 `compose config` 失败，用占位值重试，
+        # 让只读命令与 .env 检查仍可用。
+        _, compose_env = _light_env(root)
+        if compose_env is None:
+            raise DevError(
+                "compose 配置不可读且 .env 必填密钥齐全，"
+                "请检查 compose.yaml / catalog.toml") from None
+        facts = load_facts(root, extra_env=compose_env)
     return facts, catalog
 
 
@@ -121,66 +126,13 @@ def _strip_dash(args: list[str]) -> list[str]:
     return args[1:] if args and args[0] == "--" else args
 
 
-def _light_env(root: Path) -> tuple[Env, dict[str, str] | None]:
+def _light_env(root: Path, required: dict[str, str] | None = None
+               ) -> tuple[Env, dict[str, str] | None]:
+    """加载 .env 并按需返回占位 env（供只读/拆除命令容忍缺失密钥）。"""
     env = Env.load(root)
-    return env, (placeholder_env(root) if _needs_placeholder(root, env) else None)
-
-
-def _run_exec(root: Path, service: str, raw_cmd: list[str]) -> int:
-    command = _strip_dash(raw_cmd)
-    if not command:
-        raise DevError("用法：./dev exec <服务> -- <命令...>")
-    env, compose_env = _light_env(root)
-    tty = sys.stdin.isatty() and sys.stdout.isatty()
-    proc = compose(root, ["exec", "-it" if tty else "-T", service, *command],
-                   profiles=["*"], capture=False, check=False, env=compose_env)
-    if proc.returncode == 0:
-        return 0
-    known = compose_services(root, env=compose_env)
-    if known and service not in known:
-        raise DevError(f"未知服务：{service}；可用：{', '.join(sorted(known))}")
-    print(f"提示：{service} 可能未运行，或容器内命令退出码为 {proc.returncode}"
-          f"（先 ./dev ps 检查）", file=sys.stderr)
-    return proc.returncode
-
-
-def _run_logs(root: Path, service: str, follow: bool, tail: int | None) -> int:
-    log_args = ["logs"]
-    if follow:
-        log_args.append("-f")
-    if tail is not None:
-        if tail < 0:
-            raise DevError("--tail 不能为负数")
-        log_args += ["--tail", str(tail)]
-    log_args.append(service)
-    _, compose_env = _light_env(root)
-    proc = compose(root, log_args, profiles=["*"], capture=False, check=False,
-                   env=compose_env)
-    if proc.returncode == 0:
-        return 0
-    known = compose_services(root, env=compose_env)
-    if known and service not in known:
-        raise DevError(f"未知服务：{service}；可用：{', '.join(sorted(known))}")
-    print(f"提示：{service} 可能未运行（先 ./dev ps 检查）", file=sys.stderr)
-    return proc.returncode
-
-
-def _run_clean(root: Path, yes: bool) -> int:
-    if not yes:
-        print("⚠️  这会删除项目全部容器、网络与命名卷（MySQL/ES/Kafka 等数据不可逆）！")
-        try:
-            ans = input("确认继续？输入 yes: ")
-        except EOFError:
-            ans = ""
-        if ans.strip() != "yes":
-            print("已取消")
-            return 1
-    env = Env.load(root)
-    compose_env = placeholder_env(root) if _needs_placeholder(root, env) else None
-    compose(root, ["down", "-v", "--remove-orphans"], profiles=["*"],
-            capture=False, check=True, env=compose_env)
-    print("已清理全部容器、网络与数据卷")
-    return 0
+    compose_env = (placeholder_env(root, required)
+                   if _needs_placeholder(root, env, required) else None)
+    return env, compose_env
 
 
 def _doctor_without_facts(root: Path, env: Env, json_output: bool) -> int:
@@ -195,7 +147,7 @@ def _doctor_without_facts(root: Path, env: Env, json_output: bool) -> int:
              "fix": r.fix} for r in results
         ], ensure_ascii=False, indent=2))
         return 1
-    return 0 if cmd_mod._print_results(results) else 1
+    return 0 if cmd_mod.print_results(results) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -220,11 +172,11 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_mod.do_init(root, force=args.force,
                                    rotate_secrets=args.rotate_secrets)
         if cmd == "exec":
-            return _run_exec(root, args.service, args.cmd)
+            return cmd_mod.run_exec(root, args.service, args.cmd)
         if cmd == "logs":
-            return _run_logs(root, args.service, args.follow, args.tail)
+            return cmd_mod.run_logs(root, args.service, args.follow, args.tail)
         if cmd == "clean":
-            return _run_clean(root, args.yes)
+            return cmd_mod.run_clean(root, args.yes)
 
         env = Env.load(root)
         json_output = bool(getattr(args, "json", False))
@@ -233,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             passthrough = _strip_dash(args.args)
             if not passthrough:
                 raise DevError("用法：./dev compose -- <docker compose 参数...>")
-            compose_env = placeholder_env(root) if _needs_placeholder(root, env) else None
+            compose_env = _light_env(root)[1]
             return compose(root, passthrough, profiles=None, capture=False,
                            check=False, progress=False, env=compose_env).returncode
 
@@ -252,8 +204,7 @@ def main(argv: list[str] | None = None) -> int:
                           force=args.force, dry_run=args.dry_run,
                           timeout=args.wait_timeout)
             return 0
-        compose_env = (placeholder_env(root, facts.required)
-                       if _needs_placeholder(root, env, facts.required) else None)
+        _, compose_env = _light_env(root, facts.required)
         if cmd == "down":
             cmd_mod.do_down(root, facts, catalog, args.targets,
                             force=args.force, compose_env=compose_env)

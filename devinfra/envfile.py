@@ -1,4 +1,4 @@
-"""`.env` parsing, secret descriptions and masking."""
+"""`.env` 解析、密钥说明与脱敏。"""
 
 from __future__ import annotations
 
@@ -8,14 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .facts import VAR_EXPR
+
 SENSITIVE_NAME = re.compile(r"(PASSWORD|PASSWD|TOKEN|SECRET|KEY)", re.I)
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EXPORT_RE = re.compile(r"^export\s+")
-_EXPAND_RE = re.compile(
-    r"\$\$"
-    r"|\$\{(?P<braced>[A-Za-z_]\w*)(?:(?P<colon>:?)(?P<op>[-?+])(?P<arg>[^}]*))?\}"
-    r"|\$(?P<bare>[A-Za-z_]\w*)"
-)
+_EXPAND_RE = VAR_EXPR
 _DOUBLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 
 
@@ -45,9 +43,6 @@ class Env:
         if name in self.file_values:
             return ".env"
         return "默认值"
-
-    def is_sensitive(self, name: str) -> bool:
-        return bool(SENSITIVE_NAME.search(name))
 
 
 def _expand(value: str, lookup: Callable[[str], str | None], *, allow_expand: bool) -> str:
@@ -88,7 +83,7 @@ def _expand(value: str, lookup: Callable[[str], str | None], *, allow_expand: bo
         elif op == "?":
             unset = current is None or (colon == ":" and current == "")
             if unset:
-                # Keep the literal expression: the caller records a parse issue.
+                # 保留字面表达式：由调用方记入解析问题。
                 out.append(token)
                 pos = match.end()
                 continue
@@ -104,7 +99,7 @@ def _expand(value: str, lookup: Callable[[str], str | None], *, allow_expand: bo
 
 
 def _decode_double(raw: str, lookup: Callable[[str], str | None]) -> str:
-    # First protect escaped dollar signs while expanding, then decode escapes.
+    # 展开前先保护转义的美元符，之后再解码转义序列。
     sentinel = "\x00DOLLAR\x00"
     protected = raw.replace("\\$", sentinel)
     expanded = _expand(protected, lookup, allow_expand=True)
@@ -138,7 +133,7 @@ def _find_closing_quote(content: str, quote: str) -> int:
 def _parse_value(raw_val: str, lines: list[str], index: int,
                  lookup: Callable[[str], str | None],
                  issues: list[str], lineno: int) -> tuple[str, int]:
-    """Parse one value, consuming continuation lines for multi-line quotes."""
+    """解析单个值；多行引号会继续消费后续行。"""
     if not raw_val:
         return "", index
     if raw_val[0] not in ("'", '"'):
@@ -178,11 +173,10 @@ def _parse_value(raw_val: str, lines: list[str], index: int,
 
 def parse_env_file(path: Path, *, process_values: dict[str, str] | None = None,
                    return_issues: bool = False):
-    """Parse a dotenv file with Compose-like quoting and interpolation.
+    """按 Compose 风格的引号与插值规则解析 dotenv 文件。
 
-    Supports ``export`` prefixes, comments, single/double quotes, escape
-    sequences in double quotes, multi-line quoted values and simple
-    ``${VAR}``/``$VAR``/``${VAR:-default}`` expansion.
+    支持 ``export`` 前缀、注释、单/双引号、双引号内转义、多行引号值，
+    以及 ``${VAR}``/``$VAR``/``${VAR:-default}`` 展开。
     """
     data: dict[str, str] = {}
     issues: list[str] = []
@@ -240,7 +234,7 @@ def secret_descriptions(root: Path) -> dict[str, str]:
     if not path.is_file():
         return descriptions
     comments: list[str] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if line.startswith("#"):
             text = line.lstrip("#").strip()

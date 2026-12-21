@@ -1,4 +1,4 @@
-"""Policy checks and preflight validation."""
+"""策略检查与启动前校验。"""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def _weak_reason(value: str, name: str = "") -> str | None:
 
 
 def validate_infra_host(value: str) -> str | None:
-    """Return an error message if INFRA_HOST is not a valid hostname/IPv4."""
+    """INFRA_HOST 不是合法主机名/IPv4 时返回错误信息。"""
     if not value:
         return None
     if len(value) > 253 or not _HOST_RE.match(value):
@@ -131,7 +131,7 @@ def validate_infra_host(value: str) -> str | None:
     try:
         ipaddress.IPv4Address(value)
     except ValueError:
-        # Hostname labels cannot start/end with '-' and must not contain '..'.
+        # 主机名标签不能以 '-' 开头/结尾，且不允许 '..'。
         if ".." in value or any(label.startswith("-") or label.endswith("-")
                                 for label in value.split(".")):
             return "INFRA_HOST 主机名格式非法"
@@ -159,8 +159,7 @@ def is_loopback_bind(value: str) -> bool:
     return value.startswith("127.")
 
 
-def check_env_file(root: Path, env: Env, facts: Facts,
-                   catalog: Catalog | None = None) -> list[CheckResult]:
+def check_env_file(root: Path, env: Env, facts: Facts) -> list[CheckResult]:
     results: list[CheckResult] = []
     required = facts.required
     if not required:
@@ -341,10 +340,10 @@ def catalog_issues(catalog: Catalog, facts: Facts) -> list[CheckResult]:
             continue
         if meta.uri:
             if meta.uri_container_port is not None:
-                found = any(p.container == meta.uri_container_port for p in svc.ports)
+                found = svc.find_port(container=meta.uri_container_port) is not None
                 target = f"container {meta.uri_container_port}"
             elif meta.uri_port_var:
-                found = any(p.host_var == meta.uri_port_var for p in svc.ports)
+                found = svc.find_port(host_var=meta.uri_port_var) is not None
                 target = meta.uri_port_var
             else:
                 found = bool(svc.ports)
@@ -355,7 +354,7 @@ def catalog_issues(catalog: Catalog, facts: Facts) -> list[CheckResult]:
                     f"URI 端口 {target} 在 compose 中不存在",
                     "修正 catalog.toml 的 uri_port_var/uri_container_port"))
         if meta.ui is not None:
-            if not any(p.host_var == meta.ui.port_var for p in svc.ports):
+            if svc.find_port(host_var=meta.ui.port_var) is None:
                 failures.append(CheckResult(
                     f"catalog {name}", "FAIL",
                     f"UI 端口变量 {meta.ui.port_var} 不在 compose 端口映射中",
@@ -496,7 +495,7 @@ def _failures(results: list[CheckResult]) -> list[str]:
 def preflight_up(root: Path, facts: Facts, env: Env, catalog: Catalog,
                  selected: list[str], force: bool = False) -> list[str]:
     errors = _failures(check_runtime())
-    errors += _failures(check_env_file(root, env, facts, catalog))
+    errors += _failures(check_env_file(root, env, facts))
     errors += _failures(check_invariants(facts))
     errors += _failures(catalog_issues(catalog, facts))
     errors += _failures(check_images(facts, catalog, selected))
@@ -506,8 +505,3 @@ def preflight_up(root: Path, facts: Facts, env: Env, catalog: Catalog,
     errors += _failures(check_memory(facts, selected))
     return errors
 
-
-def preflight_dry_run(root: Path, facts: Facts, env: Env, catalog: Catalog,
-                      selected: list[str], force: bool = False) -> list[str]:
-    # Dry-run performs the same read-only checks as a real start.
-    return preflight_up(root, facts, env, catalog, selected, force=force)

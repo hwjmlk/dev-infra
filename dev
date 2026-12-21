@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """dev-infra 唯一入口：加载 devinfra 包并执行 CLI。"""
 
-from __future__ import annotations
-
 import sys
-from pathlib import Path
+
+# 与 devinfra.facts.MIN_PYTHON 保持一致；必须在导入 devinfra 之前检查
+# （Python 3.11 以下连 tomllib 都导入不了，会在 traceback 中裸崩）。
+MIN_PYTHON = (3, 11)
+
+if sys.version_info < MIN_PYTHON:
+    print(f"❌ 需要 Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+，"
+          f"当前 {sys.version.split()[0]}；请安装后重试", file=sys.stderr)
+    raise SystemExit(1)
+
+from pathlib import Path  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
