@@ -1,0 +1,126 @@
+# dev-infra 展示元数据唯一事实源（./dev 用标准库 tomllib 读取）
+# 只影响 urls / ps / 互斥提示 / latest 豁免；服务集合、端口变量、profile 以 compose.yaml 为准，
+# ./dev doctor 会校验两边一致。
+
+[conflicts]
+s3 = ["minio", "rustfs"]
+
+[allow_latest]
+services = ["redisinsight"]
+
+# ---------- core ----------
+[services.mysql]
+uri = "jdbc:mysql://"
+uri_port_var = "MYSQL_PORT"
+
+[services.redis]
+uri = "redis://"
+uri_port_var = "REDIS_PORT"
+
+# ---------- db ----------
+[services.postgres]
+uri = "jdbc:postgresql://"
+uri_port_var = "POSTGRES_PORT"
+
+[services.mongodb]
+uri = "mongodb://"
+uri_port_var = "MONGO_PORT"
+
+[services.mongo-express.ui]
+port_var = "MONGO_EXPRESS_PORT"
+path = "/"
+
+# ---------- nacos ----------
+[services.nacos]
+uri = "nacos://"
+uri_port_var = "NACOS_PORT"
+
+[services.nacos.ui]
+port_var = "NACOS_PORT"
+path = "/nacos"
+
+# ---------- mq ----------
+[services.rabbitmq]
+uri = "amqp://"
+uri_port_var = "RABBITMQ_PORT"
+
+[services.rabbitmq.ui]
+port_var = "RABBITMQ_MANAGEMENT_PORT"
+path = "/"
+
+[services.kafka]
+uri = "kafka://"
+uri_port_var = "KAFKA_PORT"
+
+[services.kafka-ui.ui]
+port_var = "KAFKA_UI_PORT"
+path = "/"
+
+[services.rocketmq-namesrv]
+uri = "rmq://"
+uri_port_var = "ROCKETMQ_NAMESRV_PORT"
+
+[services.rocketmq-broker]
+uri = "rmq://"
+uri_container_port = 10911
+
+[services.rocketmq-dashboard.ui]
+port_var = "ROCKETMQ_DASHBOARD_PORT"
+path = "/"
+
+# ---------- search ----------
+[services.elasticsearch]
+uri = "http://"
+uri_port_var = "ES_HTTP_PORT"
+
+[services.kibana.ui]
+port_var = "KIBANA_PORT"
+path = "/"
+
+# ---------- tx ----------
+[services.seata]
+uri = "seata://"
+uri_port_var = "SEATA_PORT"
+
+# ---------- observe ----------
+[services.prometheus.ui]
+port_var = "PROMETHEUS_PORT"
+path = "/"
+
+[services.grafana.ui]
+port_var = "GRAFANA_PORT"
+path = "/"
+
+# ---------- s3 ----------
+[services.minio]
+uri = "s3://"
+uri_port_var = "MINIO_API_PORT"
+
+[services.minio.ui]
+port_var = "MINIO_CONSOLE_PORT"
+path = "/"
+
+[services.rustfs]
+uri = "s3://"
+uri_port_var = "RUSTFS_API_PORT"
+
+[services.rustfs.ui]
+port_var = "RUSTFS_CONSOLE_PORT"
+path = "/"
+
+# ---------- web / admin ----------
+[services.nginx.ui]
+port_var = "NGINX_PORT"
+path = "/"
+
+[services.portainer.ui]
+port_var = "PORTAINER_PORT"
+path = "/"
+
+[services.adminer.ui]
+port_var = "ADMINER_PORT"
+path = "/"
+
+[services.redisinsight.ui]
+port_var = "REDIS_INSIGHT_PORT"
+path = "/"

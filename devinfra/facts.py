@@ -1,0 +1,356 @@
+"""Compose fact snapshot: services, ports, variables, dependency graph."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .errors import DevError
+
+MIN_PYTHON = (3, 11)
+MIN_COMPOSE = (2, 20)
+MEMORY_RATIO = 0.9
+CORE_GROUP = "core"
+
+VAR_EXPR = re.compile(
+    r"\$\$"
+    r"|\$\{(?P<braced>[A-Za-z_]\w*)(?:(?P<colon>:?)(?P<op>[-?+])(?P<arg>[^}]*))?\}"
+    r"|\$(?P<bare>[A-Za-z_]\w*)"
+)
+_KIND_RANK = {"plain": 1, "default": 2, "required": 3}
+
+
+@dataclass(frozen=True)
+class VarRef:
+    name: str
+    kind: str          # default / required / plain
+    value: str = ""
+
+
+@dataclass(frozen=True)
+class Port:
+    host: int
+    container: int
+    host_var: str = ""
+    host_default: int = 0
+
+
+@dataclass(frozen=True)
+class Service:
+    name: str
+    image: str
+    memory: int
+    memory_label: str
+    ports: tuple[Port, ...]
+    depends: tuple[str, ...]
+    profiles: tuple[str, ...] = ()
+    has_healthcheck: bool = True
+    healthcheck_disabled: bool = False
+    has_logging: bool = True
+
+    @property
+    def group(self) -> str:
+        return self.profiles[0] if self.profiles else CORE_GROUP
+
+
+@dataclass(frozen=True)
+class Facts:
+    project: str
+    services: dict[str, Service]
+    variables: dict[str, VarRef]
+    required: dict[str, str]
+    port_vars: dict[str, int]
+    groups: dict[str, list[str]]
+
+    def default_targets(self) -> list[str]:
+        return sorted(n for n, s in self.services.items() if not s.profiles)
+
+    def expand(self, targets: list[str] | None) -> list[str]:
+        refs = list(targets) if targets else self.default_targets()
+        result: list[str] = []
+        for target in refs:
+            if target in self.services:
+                names = [target]
+            elif target in self.groups:
+                names = self.groups[target]
+            else:
+                raise DevError(
+                    f"未知目标 {target!r}；可用服务：{', '.join(sorted(self.services))}；"
+                    f"分组：{', '.join(sorted(self.groups))}")
+            for name in names:
+                if name not in result:
+                    result.append(name)
+        return result
+
+    def closure(self, selected: list[str]) -> list[str]:
+        ordered: list[str] = []
+        done: set[str] = set()
+        path: list[str] = []
+
+        def visit(name: str) -> None:
+            if name in done:
+                return
+            if name in path:
+                raise DevError(f"depends_on 存在环：{' -> '.join(path + [name])}")
+            path.append(name)
+            for dep in self.services[name].depends:
+                if dep in self.services:
+                    visit(dep)
+            path.pop()
+            done.add(name)
+            ordered.append(name)
+
+        for name in selected:
+            visit(name)
+        return ordered
+
+    def profiles_for(self, selected: list[str]) -> list[str]:
+        return sorted({p for s in selected for p in self.services[s].profiles})
+
+    def reverse_dependents(self, selected: list[str], running: list[str]) -> list[str]:
+        chosen = set(selected)
+        result: list[str] = []
+        for name in running:
+            if name in chosen or name not in self.services:
+                continue
+            if set(self.closure([name])) & chosen:
+                result.append(name)
+        return sorted(result)
+
+
+def parse_vars(text: str) -> list[VarRef]:
+    """Extract Compose variable references, ignoring ``$$`` escapes."""
+    refs: list[VarRef] = []
+    for match in VAR_EXPR.finditer(text):
+        if match.group(0) == "$$":
+            continue
+        name = match.group("braced") or match.group("bare")
+        if not name:
+            continue
+        op = match.group("op")
+        arg = (match.group("arg") or "").strip()
+        if op == "-":
+            kind, value = "default", arg
+        elif op == "?":
+            kind, value = "required", arg
+        else:
+            # `${VAR:+alt}` and plain `${VAR}` are references, not required.
+            kind, value = "plain", ""
+        refs.append(VarRef(name, kind, value))
+    return refs
+
+
+def _iter_strings(node: Any) -> list[str]:
+    out: list[str] = []
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return out
+
+
+def collect_variables(raw: dict[str, Any]) -> dict[str, VarRef]:
+    variables: dict[str, VarRef] = {}
+    for rawsvc in (raw.get("services") or {}).values():
+        for leaf in _iter_strings(rawsvc or {}):
+            for ref in parse_vars(leaf):
+                cur = variables.get(ref.name)
+                if cur is None or _KIND_RANK[ref.kind] > _KIND_RANK[cur.kind]:
+                    variables[ref.name] = ref
+    return variables
+
+
+def format_memory(num_bytes: int) -> str:
+    gb = num_bytes / (1024 ** 3)
+    if gb >= 1:
+        return f"{gb:.2f}".rstrip("0").rstrip(".") + "g"
+    return f"{round(num_bytes / (1024 ** 2))}m"
+
+
+def _split_top_level(text: str, sep: str = ":") -> list[str]:
+    """Split on ``sep`` outside ``${...}`` and ``[...]`` groups."""
+    parts: list[str] = []
+    buf: list[str] = []
+    brace_depth = 0
+    bracket_depth = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "$" and index + 1 < len(text) and text[index + 1] == "{":
+            brace_depth += 1
+            buf.append("${")
+            index += 2
+            continue
+        if char == "}" and brace_depth:
+            brace_depth -= 1
+            buf.append(char)
+            index += 1
+            continue
+        if char == "[":
+            bracket_depth += 1
+        elif char == "]" and bracket_depth:
+            bracket_depth -= 1
+        if char == sep and brace_depth == 0 and bracket_depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _parse_raw_port(text: str) -> tuple[int, str, int]:
+    """Parse a raw compose port entry into (container, host_var, host_default)."""
+    spec = str(text).split("/", 1)[0]
+    tokens = _split_top_level(spec)
+    if not tokens:
+        return 0, "", 0
+    container_token = tokens[-1].strip()
+    container = int(container_token) if container_token.isdigit() else 0
+    host_token = tokens[-2].strip() if len(tokens) >= 2 else ""
+    var_name, var_default = "", 0
+    for ref in parse_vars(host_token):
+        var_name = ref.name
+        if ref.value.isdigit():
+            var_default = int(ref.value)
+        break
+    return container, var_name, var_default
+
+
+def build_facts(interpolated: dict[str, Any], raw: dict[str, Any]) -> Facts:
+    project = str(interpolated.get("name") or "")
+    interp_services = interpolated.get("services") or {}
+    raw_services = raw.get("services") or {}
+    services: dict[str, Service] = {}
+    variables = collect_variables(raw)
+    port_vars: dict[str, int] = {}
+
+    for name in sorted(raw_services):
+        rawsvc = raw_services[name] or {}
+        svc = interp_services.get(name) or {}
+        profiles = tuple(str(p) for p in (svc.get("profiles") or []))
+
+        interp_by_target: dict[int, dict[str, Any]] = {}
+        for entry in svc.get("ports") or []:
+            if isinstance(entry, dict) and entry.get("target") is not None:
+                interp_by_target[int(entry["target"])] = entry
+        ports: list[Port] = []
+        for entry in rawsvc.get("ports") or []:
+            if isinstance(entry, dict):
+                published = str(entry.get("published") or "")
+                target = int(entry.get("target") or 0)
+                container, var, var_default = _parse_raw_port(f"{published}:{target}")
+            else:
+                container, var, var_default = _parse_raw_port(entry)
+            if not container:
+                continue
+            resolved = interp_by_target.get(container)
+            host = container
+            if resolved is not None:
+                pub = str(resolved.get("published") or "")
+                if pub.isdigit():
+                    host = int(pub)
+            ports.append(Port(host=host, container=container,
+                              host_var=var, host_default=var_default))
+            if var:
+                port_vars.setdefault(var, var_default or host)
+
+        try:
+            mem = int(str(svc.get("mem_limit")))
+        except (TypeError, ValueError):
+            mem = 0
+        depends_raw = svc.get("depends_on") or {}
+        if isinstance(depends_raw, dict):
+            depends = tuple(sorted(
+                dep for dep, cfg in depends_raw.items()
+                if (cfg or {}).get("required", True)))
+        else:
+            depends = tuple(sorted(str(d) for d in depends_raw))
+
+        healthcheck = svc.get("healthcheck")
+        has_healthcheck = "healthcheck" in svc
+        healthcheck_disabled = bool(
+            isinstance(healthcheck, dict) and healthcheck.get("disable"))
+        services[name] = Service(
+            name=name,
+            image=str(svc.get("image") or ""),
+            memory=mem,
+            memory_label=format_memory(mem) if mem else "—",
+            ports=tuple(ports),
+            depends=depends,
+            profiles=profiles,
+            has_healthcheck=has_healthcheck,
+            healthcheck_disabled=healthcheck_disabled,
+            has_logging="logging" in svc,
+        )
+
+    if not services:
+        raise DevError("compose.yaml 中没有解析到任何服务")
+
+    groups: dict[str, list[str]] = {}
+    for name in sorted(services):
+        for group in (services[name].profiles or (CORE_GROUP,)):
+            groups.setdefault(group, []).append(name)
+
+    required = {name: ref.value for name, ref in variables.items()
+                if ref.kind == "required"}
+    return Facts(project, services, variables, required, port_vars,
+                 dict(sorted(groups.items())))
+
+
+def compose_config(root: Path, no_interpolate: bool = False,
+                   extra_env: dict[str, str] | None = None,
+                   timeout: float = 30) -> dict[str, Any]:
+    root = Path(root).expanduser().resolve()
+    compose_file = root / "compose.yaml"
+    if not compose_file.is_file():
+        raise DevError(f"缺少 {compose_file}")
+    cmd = ["docker", "compose", "-f", str(compose_file),
+           "--project-directory", str(root), "--profile", "*", "config"]
+    if no_interpolate:
+        cmd.append("--no-interpolate")
+    cmd += ["--format", "json"]
+    env = None
+    if extra_env:
+        env = {**os.environ, **{k: str(v) for k, v in extra_env.items()}}
+    try:
+        proc = subprocess.run(cmd, cwd=str(root), text=True, capture_output=True,
+                              env=env, timeout=timeout)
+    except FileNotFoundError:
+        raise DevError("未找到 docker 命令") from None
+    except subprocess.TimeoutExpired:
+        raise DevError(f"docker compose config 超时（{timeout:g}s）") from None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise DevError(f"docker compose config 失败：\n{detail}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise DevError(f"docker compose config 输出无法解析：{exc}") from None
+
+
+def load_facts(root: Path, extra_env: dict[str, str] | None = None) -> Facts:
+    root = Path(root).expanduser().resolve()
+    return build_facts(
+        compose_config(root, extra_env=extra_env),
+        compose_config(root, no_interpolate=True, extra_env=extra_env),
+    )
+
+
+def load_required(root: Path) -> dict[str, str]:
+    variables = collect_variables(
+        compose_config(Path(root), no_interpolate=True))
+    return {name: ref.value for name, ref in variables.items()
+            if ref.kind == "required"}

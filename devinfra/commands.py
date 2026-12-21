@@ -1,0 +1,447 @@
+"""High-level CLI commands and output formatting."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import secrets
+import shlex
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from .catalog import Catalog
+from .checks import (
+    CheckResult,
+    catalog_issues,
+    check_env_file,
+    check_images,
+    check_invariants,
+    check_memory,
+    check_ports,
+    check_runtime,
+    conflict_errors,
+    preflight_up,
+    validate_infra_host,
+)
+from .docker_cli import (
+    compose,
+    compose_up_cmd,
+    project_containers,
+    run_cmd,
+    running_services,
+)
+from .envfile import (
+    SENSITIVE_NAME,
+    Env,
+    mask,
+    parse_env_file,
+    secret_descriptions,
+)
+from .errors import DevError
+from .facts import Facts, format_memory, load_required
+
+
+def display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in text)
+
+
+def pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - display_width(text))
+
+
+def infra_host(env: Env) -> str:
+    value = str(env.get("INFRA_HOST") or "localhost")
+    err = validate_infra_host(value)
+    if err:
+        raise DevError(err)
+    return value
+
+
+def resolve_targets(facts: Facts, catalog: Catalog,
+                    targets: list[str] | None) -> tuple[list[str], list[str]]:
+    selected = facts.closure(facts.expand(targets))
+    conflicts = conflict_errors(catalog, selected)
+    if conflicts:
+        raise DevError("\n".join(conflicts))
+    return selected, facts.profiles_for(selected)
+
+
+def endpoints(facts: Facts, catalog: Catalog, name: str,
+              host: str = "localhost") -> list[tuple[str, str]]:
+    svc = facts.services[name]
+    meta = catalog.services.get(name)
+    out: list[tuple[str, str]] = []
+    used: set[int] = set()
+    if meta is not None and meta.uri:
+        port = None
+        if meta.uri_container_port is not None:
+            port = next((p for p in svc.ports
+                         if p.container == meta.uri_container_port), None)
+        elif meta.uri_port_var:
+            port = next((p for p in svc.ports
+                         if p.host_var == meta.uri_port_var), None)
+        else:
+            port = svc.ports[0] if svc.ports else None
+        if port is not None:
+            out.append(("uri", f"{meta.uri}{host}:{port.host}"))
+            used.add(port.container)
+    if meta is not None and meta.ui is not None:
+        ui = next((p for p in svc.ports if p.host_var == meta.ui.port_var), None)
+        if ui is not None:
+            path = "" if meta.ui.path == "/" else meta.ui.path
+            out.append(("ui", f"http://{host}:{ui.host}{path}"))
+            used.add(ui.container)
+    for port in svc.ports:
+        if port.container in used:
+            continue
+        out.append(("tcp", f"{host}:{port.host}"))
+        used.add(port.container)
+    return out
+
+
+def endpoint_lines(facts: Facts, catalog: Catalog, names: list[str],
+                   host: str = "localhost") -> list[str]:
+    lines: list[str] = []
+    for name in sorted(names):
+        for kind, address in endpoints(facts, catalog, name, host):
+            lines.append(f"  {pad(name, 18)} {pad(kind, 5)} {address}")
+    return lines
+
+
+def _print_results(results: list[CheckResult]) -> bool:
+    ok = True
+    for res in results:
+        if res.status == "FAIL":
+            ok = False
+        lines = res.message.splitlines() or [""]
+        print(f"[{res.status}] {res.name}: {lines[0]}")
+        for extra in lines[1:]:
+            print(extra)
+        if res.fix:
+            print(f"       修复：{res.fix}")
+    return ok
+
+
+def do_up(root: Path, facts: Facts, env: Env, catalog: Catalog,
+          targets: list[str] | None, force: bool = False, dry_run: bool = False,
+          timeout: int = 300) -> None:
+    if timeout <= 0:
+        raise DevError("--wait-timeout 必须是正整数")
+    selected, profiles = resolve_targets(facts, catalog, targets)
+    errors = preflight_up(root, facts, env, catalog, selected, force=force)
+    if errors:
+        raise DevError("启动前检查未通过：\n" + "\n".join(f"  - {e}" for e in errors))
+    mem = sum(facts.services[s].memory for s in selected)
+    if dry_run:
+        print(f"将启动 {len(selected)} 个服务（依赖闭包）：{', '.join(selected)}")
+        print(f"内存合计：{format_memory(mem)}；profiles：{', '.join(profiles) or '（无）'}")
+        print("compose 命令：" + shlex.join(
+            compose_up_cmd(root, selected, profiles, timeout)))
+        return
+    try:
+        run_cmd(compose_up_cmd(root, selected, profiles, timeout), cwd=root,
+                capture=False, check=True)
+    except DevError as exc:
+        raise DevError(
+            f"启动失败：{exc}\n"
+            "现场可能残留部分容器，排查步骤：\n"
+            "  ./dev ps\n"
+            "  ./dev logs <服务名>\n"
+            f"  ./dev down {' '.join(selected)}\n"
+            "  ./dev doctor") from None
+    print(f"已启动 {len(selected)} 个服务（内存合计 {format_memory(mem)}）："
+          f"{', '.join(selected)}")
+    for line in endpoint_lines(facts, catalog, selected, infra_host(env)):
+        print(line)
+
+
+def do_down(root: Path, facts: Facts, catalog: Catalog,
+            targets: list[str] | None, force: bool = False,
+            compose_env: dict[str, str] | None = None) -> None:
+    if not targets:
+        compose(root, ["down", "--remove-orphans"], profiles=["*"],
+                capture=False, check=True, env=compose_env)
+        print("已停止并移除项目全部容器与网络（数据卷保留）")
+        return
+    selected, _ = resolve_targets(facts, catalog, targets)
+    dependents = facts.reverse_dependents(
+        selected, running_services(facts.project, strict=False))
+    if dependents and not force:
+        raise DevError("以下运行中服务依赖将被移除的服务：" + ", ".join(dependents)
+                       + "\n先停止它们，或加 --force 强制移除")
+    compose(root, ["rm", "-sf", *selected], profiles=["*"],
+            capture=False, check=True, env=compose_env)
+    print(f"已移除 {len(selected)} 个服务容器：{', '.join(selected)}")
+
+
+def do_stop(root: Path, facts: Facts, catalog: Catalog,
+            targets: list[str] | None, force: bool = False,
+            compose_env: dict[str, str] | None = None) -> None:
+    if not targets:
+        compose(root, ["stop"], profiles=["*"], capture=False, check=True,
+                env=compose_env)
+        print("已停止项目全部容器（数据卷保留）")
+        return
+    selected, _ = resolve_targets(facts, catalog, targets)
+    dependents = facts.reverse_dependents(
+        selected, running_services(facts.project, strict=False))
+    if dependents and not force:
+        raise DevError("以下运行中服务依赖将被停止的服务：" + ", ".join(dependents)
+                       + "\n先停止它们，或加 --force 强制停止")
+    compose(root, ["stop", *selected], profiles=["*"], capture=False,
+            check=True, env=compose_env)
+    print(f"已停止 {len(selected)} 个服务：{', '.join(selected)}")
+
+
+def do_restart(root: Path, facts: Facts, services: list[str],
+               recreate: bool = False,
+               compose_env: dict[str, str] | None = None) -> None:
+    unknown = [svc for svc in services if svc not in facts.services]
+    if unknown:
+        raise DevError(
+            f"未知服务：{', '.join(unknown)}；可用：{', '.join(sorted(facts.services))}")
+    if recreate:
+        compose(root, ["up", "-d", "--wait", "--wait-timeout", "300",
+                       "--force-recreate", *services],
+                profiles=["*"], capture=False, check=True, env=compose_env)
+        print(f"已重建并启动 {len(services)} 个服务：{', '.join(services)}")
+    else:
+        compose(root, ["restart", *services], profiles=["*"], capture=False,
+                check=True, env=compose_env)
+        for svc in services:
+            print(f"已重启 {svc}")
+
+
+def print_urls(facts: Facts, catalog: Catalog, env: Env,
+               targets: list[str] | None, show_all: bool = False,
+               json_output: bool = False) -> int:
+    names = resolve_targets(facts, catalog, targets)[0] if targets \
+        else sorted(facts.services)
+    if not show_all:
+        running = set(running_services(facts.project, strict=True))
+        names = [n for n in names if n in running]
+    host = infra_host(env)
+    if json_output:
+        data = [
+            {"service": name, "kind": kind, "address": address}
+            for name in sorted(names)
+            for kind, address in endpoints(facts, catalog, name, host)
+        ]
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    lines = endpoint_lines(facts, catalog, names, host)
+    if not lines:
+        print("（没有运行中的服务；先 ./dev up，或加 --all 查看全部端点）")
+        return 0
+    print(f"  {pad('SERVICE', 18)} {pad('类型', 6)} 地址")
+    for line in lines:
+        print(line)
+    return 0
+
+
+def print_ps(facts: Facts, catalog: Catalog, env: Env,
+             json_output: bool = False) -> int:
+    containers = {c["service"]: c for c in project_containers(facts.project, strict=True)}
+    host = infra_host(env)
+    rows: list[dict[str, Any]] = []
+    for name in sorted(facts.services):
+        svc = facts.services[name]
+        container = containers.get(name)
+        state = container["state"] if container else "未创建"
+        health = "—"
+        if container:
+            status = container["status"]
+            if "(healthy)" in status:
+                health = "healthy"
+            elif "(unhealthy)" in status:
+                health = "unhealthy"
+            elif "(health:" in status:
+                health = "starting"
+        eps = endpoints(facts, catalog, name, host)
+        rows.append({
+            "service": name, "group": svc.group, "state": state,
+            "health": health, "memory": svc.memory_label,
+            "endpoint": eps[0][1] if eps else "",
+        })
+    if json_output:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    print(f"  {pad('SERVICE', 18)} {pad('GROUP', 8)} {pad('STATE', 9)} "
+          f"{pad('HEALTH', 10)} {pad('MEM', 5)} 端点")
+    for row in rows:
+        print(f"  {pad(row['service'], 18)} {pad(row['group'], 8)} "
+              f"{pad(row['state'], 9)} {pad(row['health'], 10)} "
+              f"{pad(row['memory'], 5)} {row['endpoint']}")
+    return 0
+
+
+def print_versions(facts: Facts, json_output: bool = False) -> int:
+    if json_output:
+        data = [
+            {"service": name, "image": svc.image, "memory": svc.memory_label,
+             "group": svc.group}
+            for name, svc in sorted(facts.services.items())
+        ]
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    print(f"  {pad('SERVICE', 18)} {pad('IMAGE', 62)} {pad('MEM', 5)} GROUP")
+    for name, svc in sorted(facts.services.items()):
+        print(f"  {pad(name, 18)} {pad(svc.image, 62)} "
+              f"{pad(svc.memory_label, 5)} {svc.group}")
+    return 0
+
+
+def print_env(facts: Facts, env: Env, json_output: bool = False) -> int:
+    sensitive = set(facts.required) | {
+        name for name in facts.variables if SENSITIVE_NAME.search(name)}
+    rows: list[dict[str, str]] = []
+    for name in sorted(sensitive):
+        rows.append({"name": name, "type": "密钥", "default": "—",
+                     "current": mask(env.get(name)), "source": env.source(name)})
+    for name in sorted(set(facts.variables) - sensitive):
+        ref = facts.variables[name]
+        if name in facts.port_vars:
+            typ, default = "端口", str(facts.port_vars[name])
+        elif ref.kind == "default":
+            typ, default = "可覆盖", ref.value
+        else:
+            typ, default = "引用", "—"
+        value = env.get(name, ref.value if ref.kind == "default" else "")
+        rows.append({"name": name, "type": typ, "default": default,
+                     "current": value or '""', "source": env.source(name)})
+    rows.sort(key=lambda r: r["name"])
+    if json_output:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    print(f"  {pad('变量', 30)} {pad('类型', 10)} {pad('默认', 26)} "
+          f"{pad('当前', 26)} 来源")
+    for row in rows:
+        print(f"  {pad(row['name'], 30)} {pad(row['type'], 10)} "
+              f"{pad(row['default'], 26)} {pad(row['current'], 26)} {row['source']}")
+    return 0
+
+
+def generate_secret(kind: str) -> str:
+    if kind == "token":
+        return base64.b64encode(secrets.token_bytes(48)).decode("ascii")
+    return secrets.token_urlsafe(24)
+
+
+def _format_env_value(value: str) -> str:
+    escaped = (value.replace("\\", "\\\\").replace('"', '\\"')
+               .replace("\n", "\\n"))
+    return f'"{escaped}"'
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".env.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> int:
+    required = load_required(root)
+    if not required:
+        raise DevError("无法从 compose.yaml 读取必填密钥列表")
+    path = Path(root) / ".env"
+    if rotate_secrets and not force:
+        raise DevError("--rotate-secrets 需要与 --force 同时使用")
+    if path.exists() and not force:
+        raise DevError(".env 已存在，拒绝覆盖（如需重建请加 --force，默认保留已有密钥；"
+                       "显式轮换请加 --force --rotate-secrets）")
+    descriptions = secret_descriptions(root)
+    existing_values = parse_env_file(path) if path.is_file() else {}
+    preserved: list[str] = []
+    if force and path.is_file():
+        for raw in path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key = line.split("=", 1)[0].strip()
+            if key.startswith("export "):
+                key = key[7:].strip()
+            if key and key not in required:
+                preserved.append(line)
+    lines = [
+        "# dev-infra 本地密钥（由 ./dev init 生成，勿提交）",
+        "# 模板见 .env.example；变量说明见 ./dev env",
+        "",
+    ]
+    preserved_secrets: list[str] = []
+    rotated: list[str] = []
+    generated: list[str] = []
+    for name in sorted(required):
+        desc = descriptions.get(name, "")
+        if desc:
+            lines.append(f"# {desc}")
+        existing = existing_values.get(name)
+        if existing and not rotate_secrets:
+            value = existing
+            preserved_secrets.append(name)
+        else:
+            kind = "token" if "TOKEN" in name else "password"
+            value = generate_secret(kind)
+            if existing:
+                rotated.append(name)
+            else:
+                generated.append(name)
+        lines.append(f"{name}={_format_env_value(value)}")
+        lines.append("")
+    if preserved:
+        lines += ["", "# ---- 原有非密钥配置（init --force 保留）----", *preserved]
+    content = "\n".join(lines).rstrip("\n") + "\n"
+    _atomic_write(path, content)
+    details = []
+    if preserved_secrets:
+        details.append(f"保留 {len(preserved_secrets)} 项已有密钥")
+    if generated:
+        details.append(f"新增 {len(generated)} 项密钥")
+    if rotated:
+        details.append(f"轮换 {len(rotated)} 项密钥")
+    if preserved:
+        details.append(f"保留 {len(preserved)} 项非密钥配置")
+    print(f"已生成 {path}（{len(required)} 项密钥，权限 0600"
+          + ("，" + "，".join(details) if details else "") + "）")
+    if rotated:
+        print("⚠️  已轮换密钥：新密钥与已有数据卷中的密码不一致，"
+              "需删卷重建（./dev clean）或改回原密码")
+    elif preserved_secrets:
+        print("提示：已有密钥保持不变；如需轮换请使用 --force --rotate-secrets"
+              "（轮换后需处理数据卷密码不一致）")
+    print("下一步：./dev up")
+    return 0
+
+
+def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
+              json_output: bool = False) -> int:
+    results = check_runtime()
+    results += check_env_file(root, env, facts, catalog)
+    results.append(CheckResult("compose 配置", "PASS",
+                               f"{len(facts.services)} 个服务"))
+    results += check_invariants(facts)
+    results += catalog_issues(catalog, facts)
+    results += check_images(facts, catalog)
+    results += check_ports(facts)
+    results += check_memory(facts)
+    if json_output:
+        print(json.dumps([
+            {"name": r.name, "status": r.status, "message": r.message,
+             "fix": r.fix}
+            for r in results
+        ], ensure_ascii=False, indent=2))
+        return 0 if not any(r.status == "FAIL" for r in results) else 1
+    return 0 if _print_results(results) else 1

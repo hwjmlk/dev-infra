@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from devinfra.envfile import parse_env_file
+
+REPO = Path(__file__).resolve().parent.parent
+FILES = ["compose.yaml", "catalog.toml", ".env.example", "README.md",
+         "dev", "config", "devinfra"]
+
+
+def _has_compose_cli() -> bool:
+    if not shutil.which("docker"):
+        return False
+    try:
+        proc = subprocess.run(["docker", "compose", "version", "--short"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def _daemon_ok() -> bool:
+    try:
+        proc = subprocess.run(["docker", "info", "--format", "{{.MemTotal}}"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip().isdigit()
+
+
+def _copy_repo() -> Path:
+    tmp = Path(tempfile.mkdtemp())
+    for name in FILES:
+        src = REPO / name
+        dst = tmp / name
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    return tmp
+
+
+@unittest.skipUnless(_has_compose_cli(), "需要 docker compose CLI")
+class CliIntegrationTest(unittest.TestCase):
+    def _run(self, root: Path, *args: str, cwd: Path | None = None):
+        env = {**os.environ, "DEV_INFRA_ROOT": str(root)}
+        return subprocess.run(
+            [sys.executable, str(root / "dev"), *args],
+            cwd=str(cwd or root), env=env, text=True, capture_output=True,
+            timeout=60)
+
+    def test_doctor_without_env_reports_instead_of_aborting(self) -> None:
+        root = _copy_repo()
+        try:
+            proc = self._run(root, "doctor")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("缺少 .env", proc.stdout)
+            self.assertIn("compose 配置", proc.stdout)
+            self.assertIn("catalog", proc.stdout)
+        finally:
+            shutil.rmtree(root)
+
+    def test_versions_and_urls_without_env(self) -> None:
+        root = _copy_repo()
+        try:
+            proc = self._run(root, "versions")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("mysql", proc.stdout)
+            proc = self._run(root, "urls", "--all")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("jdbc:mysql://localhost:3306", proc.stdout)
+        finally:
+            shutil.rmtree(root)
+
+    def test_init_preserve_and_rotate(self) -> None:
+        root = _copy_repo()
+        try:
+            proc = self._run(root, "init")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            env_path = root / ".env"
+            self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
+            first = parse_env_file(env_path, process_values={})
+            self.assertEqual(len(first), 11)
+            proc = self._run(root, "init")
+            self.assertNotEqual(proc.returncode, 0)
+            proc = self._run(root, "init", "--force")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            second = parse_env_file(env_path, process_values={})
+            self.assertEqual(first, second)
+            proc = self._run(root, "init", "--force", "--rotate-secrets")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            third = parse_env_file(env_path, process_values={})
+            self.assertNotEqual(first, third)
+            self.assertIn("已轮换密钥", proc.stdout)
+            self.assertIn("数据卷", proc.stdout)
+        finally:
+            shutil.rmtree(root)
+
+    def test_relative_root(self) -> None:
+        root = _copy_repo()
+        try:
+            parent = root.parent
+            env = {**os.environ, "DEV_INFRA_ROOT": root.name}
+            proc = subprocess.run(
+                [sys.executable, str(root / "dev"), "versions"],
+                cwd=str(parent), env=env, text=True, capture_output=True,
+                timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("mysql", proc.stdout)
+        finally:
+            shutil.rmtree(root)
+
+    @unittest.skipUnless(_daemon_ok(), "需要可用的 Docker daemon")
+    def test_dry_run_after_init(self) -> None:
+        root = _copy_repo()
+        try:
+            self.assertEqual(self._run(root, "init").returncode, 0)
+            proc = self._run(root, "up", "db", "--dry-run", "--force")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("mongodb", proc.stdout)
+            self.assertIn("mongo-express", proc.stdout)
+        finally:
+            shutil.rmtree(root)
+
+    def test_dry_run_without_env_is_friendly(self) -> None:
+        root = _copy_repo()
+        try:
+            proc = self._run(root, "up", "db", "--dry-run")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("缺少 .env", proc.stderr)
+        finally:
+            shutil.rmtree(root)
+
+
+if __name__ == "__main__":
+    unittest.main()

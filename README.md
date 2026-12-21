@@ -1,201 +1,124 @@
 # dev-infra
 
-通用 Java 开发中间件栈。不隶属于任何项目，纯本机基础设施——工具链（JDK / Maven）仍留在本机。
+通用 Java 开发中间件栈：macOS + Docker Desktop / Kiri 的本机基础设施。工具链（JDK / Maven）
+留在本机，容器只跑 MySQL、Redis、Nacos、Kafka 等中间件。不是生产编排。
 
 ## 快速开始
 
 ```bash
-cp .env.example .env    # 首次：复制模板并改密码
-make up                 # 启动默认栈（MySQL + Redis）
-make up P="mq"         # 叠加消息队列
-make ps                 # 看状态
-make urls               # 打印已启动服务的访问地址
-make help               # 看全部命令
+./dev init     # 生成 .env（随机密钥，权限 0600）；已有 .env 时拒绝覆盖
+./dev up       # 默认栈 core：MySQL + Redis（仅绑定 127.0.0.1）
+./dev doctor   # 体检：密钥 / 端口 / 内存 / 镜像 / compose 约定 / 元数据
+./dev urls     # 当前运行中服务的地址
+./dev help     # 全部命令与选项
 ```
 
-## 分组
+前置条件：Docker（Compose v2）与 Python 3.11+。`./dev` 仅用标准库，无第三方依赖。
 
-> 命令一览用 `make help` 看最快。下面这张表是分组与服务的关系。
+## 项目结构
 
-| 分组 | 服务 | 启动命令 |
-| ---- | ---- | -------- |
-| 默认 | MySQL 8.4 LTS / Redis 8.2 | `make up` |
-| `db` | PostgreSQL 18.7 / MongoDB 8.3 / mongo-express | `make up P="db"` |
-| `nacos` | Nacos 3.3.1 | `make up P="nacos"` |
-| `mq` | RabbitMQ 4.4 / Kafka 4.3.2 / RocketMQ 5.5.0 + UI | `make up P="mq"` |
-| `search` | Elasticsearch 9.2.3 / Kibana 9.2.3 | `make up P="search"` |
-| `tx` | Seata 2.6.0 | `make up P="tx"` |
-| `observe` | Prometheus / Grafana | `make up P="observe"` |
-| `minio` | Silo（原 MinIO，S3） | `make up P="minio"` |
-| `rustfs` | RustFS（S3，与 Silo 二选一） | `make up P="rustfs"` |
-| `web` | Nginx | `make up P="web"` |
-| `admin` | Portainer / Adminer / RedisInsight | `make up P="admin"` |
+```text
+compose.yaml        运行时事实源：23 个服务的镜像、端口、内存、依赖、profile、healthcheck
+catalog.toml        展示元数据唯一事实源：URI / UI / 互斥组 / allow_latest
+dev                 唯一入口（薄启动器）
+devinfra/           CLI 实现（标准库）
+  envfile.py        .env 解析、脱敏、密钥说明
+  facts.py          Compose 事实快照、变量/端口/依赖图
+  catalog.py        catalog.toml 加载
+  checks.py         密钥/端口/内存/镜像/不变量/元数据检查
+  docker_cli.py     Docker/Compose 调用、缓存与批量端口发现
+  commands.py       子命令实现与输出
+  cli.py            参数解析与命令分发
+config/             Nginx / Prometheus / RocketMQ 静态配置与模板
+docs/pitfalls.md    踩坑与兼容说明
+tests/              单元测试与隔离冒烟测试
+.env.example        必填密钥模板
+pyproject.toml      测试与静态检查配置
+```
 
-可叠加：`make up P="mq search"`
+`./dev` 是 Docker Compose 的薄封装：起停、依赖顺序、健康等待、profile 激活交给
+`docker compose` 原生能力；脚本负责目标展开、策略检查、地址查询与日常命令。
+展示元数据只存在于 `catalog.toml`，`./dev doctor` 会校验它与 `compose.yaml` 一致。
 
-> **分组原则**：**谁依赖谁就放同一组**，每个 profile 都能独立启动。
-> 反例（踩过）：`mongo-express` 依赖 `mongodb`，若把它放 `admin` 组而 `mongodb` 在 `db` 组，
-> 开 `admin` 会报 `depends on undefined service "mongodb"`；
-> 给 `mongo-express` 写 `profiles: ["admin","db"]` 也**没用**——compose 不会因为某服务横跨多组
-> 就自动激活它依赖所在的组。故 `mongo-express` 归入 `db` 组。
+## 命令
 
-## 端口与控制台一览
-
-宿主机端口（左）→ 容器内标准端口（右）。改端口去 `.env`，各变量见 `.env.example` 注释。
-`make urls` 可随时打印**当前已启动**服务的访问地址，免翻本表。
-
-| 服务 | 宿主机端口 | 访问地址 |
-| ---- | ---------- | -------- |
-| MySQL | 3306 | `localhost:3306` |
-| Redis | 6379 | `localhost:6379` |
-| PostgreSQL | 5432 | `localhost:5432` |
-| MongoDB | 27017 | `mongodb://localhost:27017` |
-| Nacos | `${NACOS_PORT:-8848}` | http://localhost:8848/nacos |
-| RabbitMQ 管理台 | 15672 | http://localhost:15672 |
-| Kafka | 9092 | `localhost:9092` |
-| Kafka UI | `${KAFKA_UI_PORT:-8899}` | http://localhost:8899 |
-| RocketMQ namesrv / broker | 9876 / 10911 | 客户端连 `localhost:9876` |
-| RocketMQ Dashboard | `${ROCKETMQ_DASHBOARD_PORT:-8082}` | http://localhost:8082 |
-| Elasticsearch | 9200 | http://localhost:9200 |
-| Kibana | 5601 | http://localhost:5601 |
-| Seata RPC | `${SEATA_PORT:-8091}` | Netty RPC + HTTP 同端口（2.4+ 已无独立控制台） |
-| Prometheus | `${PROMETHEUS_PORT:-9099}` | http://localhost:9099 |
-| Grafana | `${GRAFANA_PORT:-3000}` | http://localhost:3000 |
-| Silo(原 MinIO) API / 控制台 | 19090 / 19091 | http://localhost:19091 |
-| RustFS API / 控制台 | 19000 / 19001 | http://localhost:19001 |
-| Nginx | `${NGINX_PORT:-8080}` | http://localhost:8080 |
-| Portainer | `${PORTAINER_PORT:-9000}` | http://localhost:9000 |
-| Adminer | `${ADMINER_PORT:-8090}` | http://localhost:8090 |
-| RedisInsight | `${REDIS_INSIGHT_PORT:-5540}` | http://localhost:5540 |
-| mongo-express | `${MONGO_EXPRESS_PORT:-8081}` | http://localhost:8081 |
-
-## 常用操作
+| 命令 | 说明 |
+| --- | --- |
+| `./dev up [目标...]` | 启动服务或分组（默认 `core`）；`--dry-run` 只做检查并打印计划，`--force` 跳过端口与内存检查，`--wait-timeout N` 调整等待秒数 |
+| `./dev down [目标...]` | 停止并移除容器与网络（保留数据卷）；`--force` 忽略反向依赖保护 |
+| `./dev stop [目标...]` | 仅停止容器；`--force` 忽略反向依赖保护 |
+| `./dev restart <服务...>` | 重启现有容器；`--recreate` 按当前 `.env`/compose 重建 |
+| `./dev ps` | 全部服务状态（含未创建/已停止）；`--json` |
+| `./dev urls [目标...]` | 服务地址，默认仅运行中服务；`--all` 显示全部，`--json` |
+| `./dev env` | 变量默认值、当前值与来源（密钥按名称脱敏）；`--json` |
+| `./dev versions` | 服务镜像与版本；`--json` |
+| `./dev doctor` | 只读体检；`--json` |
+| `./dev logs <服务> [-f] [--tail N]` | 查看日志 |
+| `./dev exec <服务> -- <命令...>` | 容器内执行命令；TTY 自动 `-it`，非 TTY 用 `-T`，透传真实退出码 |
+| `./dev pull [目标...]` | 拉取镜像（缺省为全部服务） |
+| `./dev init [--force] [--rotate-secrets]` | 生成或补齐 `.env`；`--force` 保留已有密钥，`--rotate-secrets` 显式轮换全部密钥 |
+| `./dev clean` | 删除全部容器、网络与数据卷（不可逆，需输入 `yes` 确认；`--yes` 跳过） |
+| `./dev compose -- <参数...>` | 逃生口：透传 `docker compose`（不强制注入 profile） |
 
 ```bash
-make ps                 # 状态（含未启动的 profile）
-make urls               # 打印已启动服务的访问地址
-make logs S=mysql      # 跟踪日志
-make restart S=mysql   # 重启单个服务
-make pull               # 拉取镜像
-make down               # 停止（保留数据）
-make clean              # 停止 + 删除所有数据卷（不可逆，会二次确认）
-make config             # 展开最终配置，排查变量插值
-make validate           # 校验配置语法 + 弱密码检测
+./dev up mq                       # RabbitMQ + Kafka + RocketMQ 及各自 UI
+./dev up kafka kafka-ui           # 只起 Kafka 与 Kafka UI
+./dev up mq search                # 目标可叠加多个分组
+./dev restart mysql --recreate    # 使 .env / compose 变更生效
 ```
 
 ## 约定
 
-- 密码等敏感配置在 `.env`（已 gitignore），模板是 `.env.example`（会提交）。
-- compose 里标了 `:?` 的变量是**必填**，缺了会直接报错而不是静默用空值。
-- **不要在 `.env` 里写 `COMPOSE_PROJECT_NAME`**：项目名由 `compose.yaml` 顶层的 `name: dev-infra` 决定，而 `.env` 里的 `COMPOSE_PROJECT_NAME` 优先级更高，两处不一致会让卷前缀悄悄改名（表现为「数据卷找不到 / 凭空多出一堆空卷」）。
-- 不设 `restart` 策略：Docker Desktop 重启后不自动拉起，按需 `make up`。
-- `mem_limit` 是防单个服务吃满内存的上限，按本机内存调。
-- 日志已配轮转（`10m × 3`），不会无限增长。
-- 端口左边宿主机、右边容器内标准端口；容器间用服务名互访（`mysql:3306`）。
-- 与项目内的 `docker-compose.dev.yml` 可能抢 3306/6379，用本栈前先停那个。
-- Silo 与 RustFS **二选一**，别同时开。
+### 服务与分组
 
-## 文件
+- 服务名（`mysql`、`kafka`）和分组名（即 profile：`db`、`mq`、`nacos`、`search`、`tx`、
+  `observe`、`minio`、`rustfs`、`web`、`admin`）都可作为目标；无 profile 的 `mysql`、`redis`
+  属于默认组 `core`。没有 `all` 预设，按需选择。
+- 只启动显式选中的服务，不会顺带起同组其它服务；`./dev up kafka-ui` 会自动带上依赖的 `kafka`。
+- `db` 组包含 `mongodb`、`mongo-express`、`postgres`。`mongo-express` 依赖 `mongodb`，已启用
+  Basic Auth：用户名 `MONGO_EXPRESS_USER`（默认 `admin`），密码复用 `MONGO_ROOT_PASSWORD`。
+- `minio`（镜像 `pgsty/silo`）与 `rustfs` 互斥，同时选中会被拒绝。
 
-```text
-compose.yaml        编排文件（唯一，含 profile 分组与服务级踩坑注释）
-Makefile            命令封装（up/urls/logs/validate…）
-.env                真实密码（gitignore）
-.env.example        模板（提交）
-config/nginx/       Nginx 站点配置与静态文件
-config/prometheus/  Prometheus 抓取配置
-config/rocketmq/    RocketMQ broker.conf
-```
+### 护栏与恢复
 
-改 Nginx / Prometheus / RocketMQ 配置：改 `config/` 下 bind mount 指向的文件，然后 `make restart S=<服务>`。
+- 启动前检查：缺密钥、弱密钥、端口被占（含项目内端口冲突）、内存超预算、`latest` 镜像违规、
+  互斥组同时选中、compose 约定或元数据不一致。任一失败即拒绝并给出修复命令。
+- 内存预算 = Docker VM 内存 × 0.9，`mem_limit` 之和为保守上限估算；`--force` 只越过端口与内存检查。
+- `doctor` 在缺少或弱 `.env` 时仍输出完整报告；`versions/ps/urls/env` 不因 `.env` 缺失失败；
+  `down/stop/clean` 在必填变量缺失时用占位环境完成 Compose 解析，仍可清理已有容器。
 
----
+### 配置与生效方式
 
-## 附录
+- 敏感配置放在 `.env`（已 gitignore）；`.env.example` 只列 11 项必填密钥并提交。
+- `compose.yaml` 中标 `:?` 的变量为必填，缺失时 `docker compose config` 直接报错。
+- 数据面端口默认标准值；除 RocketMQ broker 主端口 10911 外均参数化为 `${VAR:-默认值}`，
+  冲突时在 `.env` 覆盖（如 `MYSQL_PORT=13306`）。
+- 所有端口默认只绑定 `127.0.0.1`（`BIND_ADDR`）。需要局域网访问时在 `.env` 设置
+  `BIND_ADDR=0.0.0.0` 与 `INFRA_HOST=<宿主机 LAN IP>`；`./dev urls` 与 Kafka/RocketMQ
+  广播地址都使用 `INFRA_HOST`（默认 `localhost`，RocketMQ 默认 `host.docker.internal`）。
+- 修改 `.env` 的端口/密码/`BIND_ADDR`/`INFRA_HOST` 或 `compose.yaml` 的镜像/环境后，需
+  `./dev up <服务>` 或 `./dev restart <服务> --recreate` 重建容器；仅 `./dev restart` 复用旧容器环境。
+  `config/nginx`、`config/prometheus`、`config/rocketmq` 为 bind mount，改完 `./dev restart <服务>` 生效。
+- 不要设置 `COMPOSE_PROJECT_NAME`：项目名由 `compose.yaml` 顶层 `name: dev-infra` 决定，
+  不一致会让卷前缀悄悄改名。
+- 容器间用服务名互访（`mysql:3306`）；容器访问宿主机用 `host.docker.internal`。
+- 不设置 `restart` 策略：Docker 重启后不自动拉起，按需 `./dev up`。
+- RocketMQ 数据不持久化（broker 故意不挂 store 卷），`./dev down` 后数据丢失。
 
-### Spring Boot 3 / 4 兼容性
+### compose 书写规约
 
-**本栈同时兼容 Boot 3 与 Boot 4，不需要拆成两套。**
+- 一个服务只写一个 `profile`（分组与展示都以它为准）。
+- `healthcheck` 写在服务块内；无法命令式探活的服务用 `healthcheck: disable: true`（如 `portainer`）。
+- 每个服务必须有 `mem_limit` 与 `logging` 轮转。
+- 以上约定及 `catalog.toml` 与 `compose.yaml` 的一致性由 `./dev doctor` 校验。
+- 新增服务：在 `compose.yaml` 添加定义；需要连接串或 UI 地址展示时在 `catalog.toml` 补表项。
 
-差异在客户端库版本（由各项目自己的依赖管理决定），这里是服务端——各项目用各自客户端连同一个服务端即可。
+### 安全
 
-| 项目 | 客户端 | 连本栈的 |
-| ---- | ------ | -------- |
-| Boot 3.5（SCA 2025.0.0.0） | nacos-client 3.x / seata 2.5.0 | Nacos 3.3.1 / Seata 2.6.0 ✅ |
-| Boot 4.0（SCA 2025.1.0.0） | nacos-client 3.x / seata 2.5.0 | Nacos 3.3.1 / Seata 2.6.0 ✅ |
+本机开发栈。管理台（Adminer、Kafka UI、RocketMQ Dashboard、RedisInsight 等）大多无内置鉴权；
+Elasticsearch/Kibana 为本地开发关闭 security；Portainer 挂载 `docker.sock` 等价宿主机 root 权限。
+请勿在不可信网络将 `BIND_ADDR` 设为 `0.0.0.0`。
 
-**Seata 版本**：两个主流 SCA 分支都钉 **seata 2.5.0** 客户端，本栈服务端用 **2.6.0**。
-官方口径是「两端版本一致」，但实测 2.x 跨 minor 双向兼容（用真实 Spring Boot 应用 + seata starter，
-TM 注册、服务端分配 XID、全局事务 commit 全通过），无需为 Boot 3 / 4 各起一套：
+## 文档
 
-| 客户端 | 服务端 2.5.0 | 服务端 2.6.0（本栈） |
-| ------ | ------------ | -------------------- |
-| Boot 3.5 + SCA 2025.0（seata 2.5.0） | ✅ | ✅ |
-| Boot 4.0 + SCA 2025.1（seata 2.5.0） | ✅ | ✅ |
-| Boot 4.0 + 显式 seata 2.6.0 | ✅ | ✅ |
-| 裸 seata-all 2.0.0 客户端 | ✅ | ✅ |
-
-其他注意：groupId 从 `io.seata` 变为 `org.apache.seata`（2.0 前后）；2.4+ 移除 7091 控制台，
-HTTP API 合并进 8091（Netty RPC 复用，浏览器直接访问返回 404 属正常）。
-
-### 版本策略
-
-- **应用直连的中间件钉死版本**：MySQL / PostgreSQL / MongoDB / Redis / RabbitMQ / Kafka / RocketMQ / Nacos / Seata / Elasticsearch。版本差异会直接反映到项目行为。
-  - 钉法统一到 **minor**（如 `redis:8.2`、`postgres:18.7`），不用裸 major tag（`redis:7` 会随 minor 漂移）；纯管理台（如 RedisInsight）可 latest。
-- **Elasticsearch 与 Kibana 版本号必须完全一致**，否则连不上。
-- **不要用 `latest`**。纯管理台（RedisInsight）例外。
-
-### 镜像 tag 与启动验证状态（2026-12-20 全量升级后实测）
-
-**全部镜像 `docker pull` 有效**，**全部服务真客户端实操验证**（分 6 批：默认/db/nacos/mq/search+tx/observe+minio+rustfs+web+admin）：
-
-| 镜像 | tag | 说明 |
-| ---- | --- | ---- |
-| `prom/prometheus` | `v3.17.0` | 最新稳定分支 |
-| `grafana/grafana` | `13.4.0` | 官方最新 GA；网传 14.x 是 Helm chart 版本，不是 app 版本 |
-| `portainer/portainer-ce` | `2.45.6` | LTS |
-| `adminer` | `6.3.2` | 最新 |
-| `mongo-express` | `1.0.2` | 官方镜像已标记 DEPRECATED，无更新版本 |
-| `kafbat/kafka-ui` | `v1.5.1` | 从 provectuslabs 迁到 kafbat 社区（环境变量兼容） |
-| `apacherocketmq/rocketmq-dashboard` | `2.1.0` | 最新 release |
-| `pgsty/silo` | `RELEASE.2026-12-16T00-00-00Z` | 原 pgsty/minio 改名，S3 兼容 |
-| `rustfs/rustfs` | `1.0.7` | 最新稳定（1.1.x 仍是预览版） |
-| `nginx` | `1.31.11` | mainline，含 2026-12 安全修复 |
-| `redis/redisinsight` | `latest` | 纯管理台，无稳定版本 API |
-
-实测结论（真客户端操作，非仅 healthcheck）：
-
-```text
-mysql    新密码登录 + SHOW DATABASES/VERSION      redis    AUTH + SET/GET
-postgres 18.7 SELECT version()                     mongodb  mongosh ping -> 1
-nacos    控制台 200                                rabbitmq management 200
-kafka    建/列/删 topic                            rocketmq Producer 发消息 SEND_OK
-kafka-ui 200（kafbat）                             dashboard 200
-es 9.2.3 集群 green + 索引 CRUD                    kibana 9.2.3 302
-seata 2.6 TCP 8091 healthy                         prometheus query API success
-grafana  用密码登录 API                            silo     mc 建桶/列桶
-rustfs   1.0.7 health 200                          nginx    静态页内容正确
-portainer / adminer / redisinsight 均 200
-```
-
-> **本机装不下全量**：全部服务 `mem_limit` 合计 **18.75GB**，而本机 Docker VM（Kiri）只有 **7.8GB**，
-> 同时开必被OOM Kill。所以验证是**分 6 批**做的
-> （默认 / db / nacos / mq / search+tx / observe+对象存储+web+admin），每批起完验证→关闭→下一批。
-> 想全开请在 Kiri / Docker Desktop 里调高内存上限。
-
-> **两个镜像命名坑（都踩过）**：
->
-> 1. **label 里的版本号 ≠ Docker tag 名**。rustfs 镜像 label 写 `version=v1.0.7`，
->    但 Hub 上 tag 是 `1.0.7`，写 `v1.0.7` 报 `not found`。
-> 2. **仓库名也会变**。RedisInsight 官方镜像已迁到 `redis/redisinsight`，
->    写 `redisinsight/redisinsight` 报
->    `pull access denied... repository does not exist`（不是 tag 问题）。
->
-> 排查时**必须区分**「引用无效」和「网络不通」：
-> `not found` / `manifest unknown` / `does not exist` / `access denied` = 引用写错；
-> `Bad Gateway` / `timeout` = 网络问题，**不代表 tag 不存在**。
-
-### RocketMQ 踩坑记录
-
-详见 `compose.yaml` 的 rocketmq 服务注释（command 关键字、不挂 store 卷、dashboard 8082、
-brokerIP1 用 host.docker.internal）——都是实测踩坑，结论与配置同址，避免两处维护。
+- `docs/pitfalls.md`：各中间件的实测踩坑、兼容性与配置细节。

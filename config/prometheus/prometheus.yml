@@ -1,5 +1,6 @@
-# Prometheus 配置（通用 Mac 开发环境）
-# 默认只抓取 Prometheus 自身；接入 Spring Boot 应用时，把下方示例解开并改成你的服务地址即可。
+# Prometheus 配置（bind mount 自 config/prometheus/，改完执行 ./dev restart prometheus）
+# 默认只抓取 Prometheus 自身；抓取宿主机应用时用 host.docker.internal，不要用 localhost。
+
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
@@ -9,12 +10,11 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9090"]
 
-  # ---- 示例：抓取 Spring Boot Actuator/Micrometer 指标 ----
-  # 前提：应用开启 management.endpoints.web.exposure.include=prometheus
-  #       management.metrics.tags.application=your-app
+  # 示例：抓取本机 Spring Boot Actuator/Micrometer 指标
+  # 应用需开启 management.endpoints.web.exposure.include=prometheus
   # - job_name: "spring-boot"
   #   metrics_path: "/actuator/prometheus"
   #   static_configs:
-  #     - targets: ["host.docker.internal:8080"]   # 本机跑的应用用 host.docker.internal
+  #     - targets: ["host.docker.internal:8080"]
   #       labels:
   #         application: "your-app"

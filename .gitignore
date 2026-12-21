@@ -1,16 +1,9 @@
-# 含密码的本地环境配置，防止误提交
+# 本地环境配置（含密码，模板 .env.example 保留）
 .env
-
-# 本地环境变量备份（可能含明文密码）
-.env.bak-*
-
-# 旧版编排文件的历史备份 / 迁移留档
-docker-compose.yml.bak-*
-docker-compose.yml.migrated-to-*
+.env.*
+!.env.example
 
 # macOS
-# 注意：.DS_Store 之前已被 git 跟踪，光靠这里忽略不掉，
-# 需要 `git rm --cached` 取消跟踪（已在新提交里处理）。
 .DS_Store
 **/.DS_Store
 
@@ -18,7 +11,21 @@ docker-compose.yml.migrated-to-*
 .idea/
 .vscode/
 *.swp
-
-# 工具缓存
-.rumdl_cache/
+.ropeproject/
 .openidea/
+
+# Python 缓存与构建产物
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+.coverage
+htmlcov/
+*.egg-info/
+artifacts/
+
+# 本地助手工作区
+.workbuddy/
+.workbuddy-ai/

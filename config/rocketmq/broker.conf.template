@@ -1,0 +1,19 @@
+# RocketMQ broker 配置模板（只读挂载为容器内 /home/rocketmq/conf/broker.conf.template）
+# 启动脚本把 brokerIP1 替换为 INFRA_HOST（默认 host.docker.internal）后写入实际 broker.conf；
+# 切换局域网地址请改 .env 的 INFRA_HOST，不要改这里。详见 docs/pitfalls.md。
+
+brokerClusterName = DefaultCluster
+brokerName = broker-a
+brokerId = 0
+deleteWhen = 04
+fileReservedTime = 48
+brokerRole = ASYNC_MASTER
+flushDiskType = ASYNC_FLUSH
+
+# 不能填容器内网 IP，否则宿主机客户端连不上；listenPort 与 compose 端口映射保持一致
+brokerIP1 = host.docker.internal
+listenPort = 10911
+
+# 本地开发：允许自动创建 topic 与消费组
+autoCreateTopicEnable = true
+autoCreateSubscriptionGroup = true
