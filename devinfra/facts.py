@@ -1,4 +1,4 @@
-"""Compose fact snapshot: services, ports, variables, dependency graph."""
+"""Compose 事实快照：服务、端口、变量与依赖图。"""
 
 from __future__ import annotations
 
@@ -56,6 +56,15 @@ class Service:
     @property
     def group(self) -> str:
         return self.profiles[0] if self.profiles else CORE_GROUP
+
+    def find_port(self, *, container: int | None = None,
+                  host_var: str = "") -> "Port | None":
+        """按容器端口或宿主机端口变量查第一条映射，无则 None。"""
+        if container is not None:
+            return next((p for p in self.ports if p.container == container), None)
+        if host_var:
+            return next((p for p in self.ports if p.host_var == host_var), None)
+        return None
 
 
 @dataclass(frozen=True)
@@ -124,7 +133,7 @@ class Facts:
 
 
 def parse_vars(text: str) -> list[VarRef]:
-    """Extract Compose variable references, ignoring ``$$`` escapes."""
+    """提取 Compose 变量引用；忽略 ``$$`` 转义。"""
     refs: list[VarRef] = []
     for match in VAR_EXPR.finditer(text):
         if match.group(0) == "$$":
@@ -178,7 +187,7 @@ def format_memory(num_bytes: int) -> str:
 
 
 def _split_top_level(text: str, sep: str = ":") -> list[str]:
-    """Split on ``sep`` outside ``${...}`` and ``[...]`` groups."""
+    """在 ``${...}`` 与 ``[...]`` 分组之外按 ``sep`` 切分。"""
     parts: list[str] = []
     buf: list[str] = []
     brace_depth = 0
@@ -212,7 +221,7 @@ def _split_top_level(text: str, sep: str = ":") -> list[str]:
 
 
 def _parse_raw_port(text: str) -> tuple[int, str, int]:
-    """Parse a raw compose port entry into (container, host_var, host_default)."""
+    """把原始 compose 端口条目解析为 (容器端口, 宿主机变量, 宿主机默认端口)。"""
     spec = str(text).split("/", 1)[0]
     tokens = _split_top_level(spec)
     if not tokens:

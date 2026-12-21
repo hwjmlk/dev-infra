@@ -1,4 +1,4 @@
-"""Display metadata catalog (single source of truth for URI/UI/conflicts)."""
+"""展示元数据目录（URI / UI / 互斥组 / allow_latest 的唯一事实源）。"""
 
 from __future__ import annotations
 
