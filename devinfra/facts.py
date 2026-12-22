@@ -45,7 +45,6 @@ class Service:
     depends: tuple[str, ...]
     profiles: tuple[str, ...] = ()
     has_healthcheck: bool = True
-    healthcheck_disabled: bool = False
     has_logging: bool = True
 
     @property
@@ -289,7 +288,6 @@ def _build_service(name: str, rawsvc: dict[str, Any],
     """从原始/插值后的服务配置构建 Service（及端口变量映射）。"""
     ports, port_vars = _resolve_service_ports(rawsvc, svc)
     mem = _parse_memory(svc)
-    healthcheck = svc.get("healthcheck")
     service = Service(
         name=name,
         image=str(svc.get("image") or ""),
@@ -299,8 +297,6 @@ def _build_service(name: str, rawsvc: dict[str, Any],
         depends=_parse_depends(svc),
         profiles=tuple(str(p) for p in (svc.get("profiles") or [])),
         has_healthcheck="healthcheck" in svc,
-        healthcheck_disabled=bool(
-            isinstance(healthcheck, dict) and healthcheck.get("disable")),
         has_logging="logging" in svc,
     )
     return service, port_vars

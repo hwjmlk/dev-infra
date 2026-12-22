@@ -22,6 +22,8 @@ compose.yaml        运行时事实源：23 个服务的镜像、端口、内存
 catalog.toml        展示元数据唯一事实源：URI / UI / 互斥组 / allow_latest
 dev                 唯一入口（薄启动器）
 devinfra/           CLI 实现（标准库）
+  __init__.py       包版本
+  errors.py         面向用户的 DevError（CLI 打印不带 traceback）
   envfile.py        .env 解析、脱敏、密钥说明
   facts.py          Compose 事实快照、变量/端口/依赖图
   catalog.py        catalog.toml 加载
@@ -33,7 +35,7 @@ config/             Nginx / Prometheus / RocketMQ 静态配置与模板
 docs/pitfalls.md    踩坑与兼容说明
 tests/              单元测试与隔离冒烟测试
 .env.example        必填密钥模板
-pyproject.toml      测试与静态检查配置
+pyproject.toml      ruff / mypy 静态检查配置（测试用 stdlib unittest）
 ```
 
 `./dev` 是 Docker Compose 的薄封装：起停、依赖顺序、健康等待、profile 激活交给
@@ -59,6 +61,7 @@ pyproject.toml      测试与静态检查配置
 | `./dev init [--force] [--rotate-secrets]` | 生成或补齐 `.env`；`--force` 保留已有密钥，`--rotate-secrets` 显式轮换全部密钥 |
 | `./dev clean` | 删除全部容器、网络与数据卷（不可逆，需输入 `yes` 确认；`--yes` 跳过） |
 | `./dev compose -- <参数...>` | 逃生口：透传 `docker compose`（不强制注入 profile） |
+| `./dev help [主题]` | 无参显示全部命令；带主题显示该命令帮助 |
 
 ```bash
 ./dev up mq                       # RabbitMQ + Kafka + RocketMQ 及各自 UI
