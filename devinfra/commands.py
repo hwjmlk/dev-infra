@@ -61,6 +61,7 @@ def display_width(text: str) -> int:
 def pad(text: str, width: int) -> str:
     return text + " " * max(0, width - display_width(text))
 
+# ==================== 通用工具（表格对齐、主机名、目标解析） ====================
 
 def infra_host(env: Env) -> str:
     value = str(env.get("INFRA_HOST") or "localhost")
@@ -118,6 +119,7 @@ def endpoint_lines(facts: Facts, catalog: Catalog, names: list[str],
             lines.append(f"  {pad(name, 18)} {pad(kind, 5)} {address}")
     return lines
 
+# ==================== 检查结果输出（doctor / preflight 共用） ====================
 
 def print_results(results: list[CheckResult]) -> bool:
     ok = True
@@ -132,6 +134,7 @@ def print_results(results: list[CheckResult]) -> bool:
             print(f"       修复：{res.fix}")
     return ok
 
+# ==================== 服务生命周期（up / down / stop / restart） ====================
 
 def do_up(root: Path, facts: Facts, env: Env, catalog: Catalog,
           targets: list[str] | None, force: bool = False, dry_run: bool = False,
@@ -232,6 +235,7 @@ def do_restart(root: Path, facts: Facts, services: list[str],
         for svc in services:
             print(f"已重启 {svc}")
 
+# ==================== 展示命令（urls / ps / versions / env） ====================
 
 def print_urls(facts: Facts, catalog: Catalog, env: Env,
                targets: list[str] | None, show_all: bool = False,
@@ -341,6 +345,7 @@ def print_env(facts: Facts, env: Env, json_output: bool = False) -> int:
               f"{pad(row['default'], 26)} {pad(row['current'], 26)} {row['source']}")
     return 0
 
+# ==================== .env 生成（init） ====================
 
 def generate_secret(kind: str) -> str:
     if kind == "token":
@@ -477,6 +482,7 @@ def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> in
     print("下一步：./dev up")
     return 0
 
+# ==================== doctor ====================
 
 def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
               json_output: bool = False) -> int:
@@ -515,6 +521,7 @@ def _exec_or_logs(root: Path, args: list[str], service: str,
               f"{proc.returncode}（先 ./dev ps 检查）", file=sys.stderr)
     return proc.returncode
 
+# ==================== 轻量直通命令（exec / logs / clean，不加载 facts） ====================
 
 def run_exec(root: Path, service: str, raw_cmd: list[str]) -> int:
     command = raw_cmd[1:] if raw_cmd and raw_cmd[0] == "--" else raw_cmd
