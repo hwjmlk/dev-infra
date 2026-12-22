@@ -10,6 +10,7 @@ import shlex
 import sys
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -369,6 +370,79 @@ def _atomic_write(path: Path, content: str) -> None:
         raise
 
 
+@dataclass
+class _InitPlan:
+    """init 的执行清单：各密钥的去向与保留的非密钥行。"""
+    kept: list[str]       # 复用已有值
+    rotated: list[str]    # 轮换（有旧值但被要求轮换）
+    generated: list[str]  # 全新生成
+    preserved_lines: list[str]  # 非密钥配置原样保留
+
+
+def _collect_preserved_lines(path: Path, required: dict[str, str]) -> list[str]:
+    """init --force 时，.env 中不属于必填密钥的行原样保留。"""
+    preserved: list[str] = []
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key = line.split("=", 1)[0].strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        if key and key not in required:
+            preserved.append(line)
+    return preserved
+
+
+def _plan_init(root: Path, path: Path, required: dict[str, str],
+               rotate_secrets: bool) -> _InitPlan:
+    """决定每个必填密钥是保留、轮换还是新生成。"""
+    existing_values = parse_env_file(path) if path.is_file() else {}
+    plan = _InitPlan(kept=[], rotated=[], generated=[],
+                     preserved_lines=(
+                         _collect_preserved_lines(path, required)
+                         if path.is_file() else []))
+    for name in sorted(required):
+        existing = existing_values.get(name)
+        if existing and not rotate_secrets:
+            plan.kept.append(name)
+        elif existing:
+            plan.rotated.append(name)
+        else:
+            plan.generated.append(name)
+    return plan
+
+
+def _render_init_content(root: Path, path: Path, required: dict[str, str],
+                         plan: _InitPlan, rotate_secrets: bool) -> str:
+    """按 plan 渲染新 .env 的全部内容。"""
+    descriptions = secret_descriptions(root)
+    existing_values = parse_env_file(path) if path.is_file() else {}
+    disposition = {name: "keep" for name in plan.kept}
+    disposition.update({name: "rotate" for name in plan.rotated})
+    disposition.update({name: "generate" for name in plan.generated})
+    lines = [
+        "# dev-infra 本地密钥（由 ./dev init 生成，勿提交）",
+        "# 模板见 .env.example；变量说明见 ./dev env",
+        "",
+    ]
+    for name in sorted(required):
+        desc = descriptions.get(name, "")
+        if desc:
+            lines.append(f"# {desc}")
+        if disposition[name] == "keep":
+            value = existing_values[name]
+        else:
+            kind = "token" if "TOKEN" in name else "password"
+            value = generate_secret(kind)
+        lines.append(f"{name}={_format_env_value(value)}")
+        lines.append("")
+    if plan.preserved_lines:
+        lines += ["", "# ---- 原有非密钥配置（init --force 保留）----",
+                  *plan.preserved_lines]
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
 def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> int:
     required = load_required(root)
     if not required:
@@ -379,63 +453,25 @@ def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> in
     if path.exists() and not force:
         raise DevError(".env 已存在，拒绝覆盖（如需重建请加 --force，默认保留已有密钥；"
                        "显式轮换请加 --force --rotate-secrets）")
-    descriptions = secret_descriptions(root)
-    existing_values = parse_env_file(path) if path.is_file() else {}
-    preserved: list[str] = []
-    if force and path.is_file():
-        for raw in path.read_text(encoding="utf-8-sig").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key = line.split("=", 1)[0].strip()
-            if key.startswith("export "):
-                key = key[7:].strip()
-            if key and key not in required:
-                preserved.append(line)
-    lines = [
-        "# dev-infra 本地密钥（由 ./dev init 生成，勿提交）",
-        "# 模板见 .env.example；变量说明见 ./dev env",
-        "",
-    ]
-    preserved_secrets: list[str] = []
-    rotated: list[str] = []
-    generated: list[str] = []
-    for name in sorted(required):
-        desc = descriptions.get(name, "")
-        if desc:
-            lines.append(f"# {desc}")
-        existing = existing_values.get(name)
-        if existing and not rotate_secrets:
-            value = existing
-            preserved_secrets.append(name)
-        else:
-            kind = "token" if "TOKEN" in name else "password"
-            value = generate_secret(kind)
-            if existing:
-                rotated.append(name)
-            else:
-                generated.append(name)
-        lines.append(f"{name}={_format_env_value(value)}")
-        lines.append("")
-    if preserved:
-        lines += ["", "# ---- 原有非密钥配置（init --force 保留）----", *preserved]
-    content = "\n".join(lines).rstrip("\n") + "\n"
+    plan = _plan_init(root, path, required, rotate_secrets)
+    content = _render_init_content(root, path, required, plan, rotate_secrets)
     _atomic_write(path, content)
+
     details = []
-    if preserved_secrets:
-        details.append(f"保留 {len(preserved_secrets)} 项已有密钥")
-    if generated:
-        details.append(f"新增 {len(generated)} 项密钥")
-    if rotated:
-        details.append(f"轮换 {len(rotated)} 项密钥")
-    if preserved:
-        details.append(f"保留 {len(preserved)} 项非密钥配置")
+    if plan.kept:
+        details.append(f"保留 {len(plan.kept)} 项已有密钥")
+    if plan.generated:
+        details.append(f"新增 {len(plan.generated)} 项密钥")
+    if plan.rotated:
+        details.append(f"轮换 {len(plan.rotated)} 项密钥")
+    if plan.preserved_lines:
+        details.append(f"保留 {len(plan.preserved_lines)} 项非密钥配置")
     print(f"已生成 {path}（{len(required)} 项密钥，权限 0600"
           + ("，" + "，".join(details) if details else "") + "）")
-    if rotated:
+    if plan.rotated:
         print("⚠️  已轮换密钥：新密钥与已有数据卷中的密码不一致，"
               "需删卷重建（./dev clean）或改回原密码")
-    elif preserved_secrets:
+    elif plan.kept:
         print("提示：已有密钥保持不变；如需轮换请使用 --force --rotate-secrets"
               "（轮换后需处理数据卷密码不一致）")
     print("下一步：./dev up")
