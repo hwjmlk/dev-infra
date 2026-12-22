@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .catalog import Catalog, load_catalog
-from .checks import CheckResult, check_runtime
+from .checks import CheckResult, check_runtime, host_env_errors
 from .docker_cli import compose
 from .envfile import Env
 from .errors import DevError
@@ -36,6 +36,10 @@ def resolve_root() -> Path:
 
 def _load_context(root: Path, env: Env) -> tuple[Facts, Catalog]:
     catalog = load_catalog(root)
+    host_errors = host_env_errors(env)
+    if host_errors:
+        raise DevError(
+            "环境变量校验失败：\n" + "\n".join(f"  - {e}" for e in host_errors))
     try:
         facts = load_facts(root)
     except DevError as exc:
@@ -125,16 +129,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _strip_dash(args: list[str]) -> list[str]:
-    return args[1:] if args and args[0] == "--" else args
-
-
-def _doctor_without_facts(root: Path, json_output: bool) -> int:
+def _doctor_without_facts(root: Path, json_output: bool,
+                          cause: str = "") -> int:
     results = check_runtime()
+    if cause:
+        message = f"无法读取 compose 配置\n根因：{cause}"
+    else:
+        message = "无法读取 compose 配置（Docker CLI 不可用或 compose.yaml/catalog 有误）"
     results.append(CheckResult(
-        "compose 配置", "FAIL",
-        "无法读取 compose 配置（Docker CLI 不可用或 compose.yaml/catalog 有误）",
-        "确认 docker 命令可用且 compose.yaml、catalog.toml 合法"))
+        "compose 配置", "FAIL", message,
+        "确认 docker 命令可用且 compose.yaml、catalog.toml 合法；"
+        "检查 .env 中的 BIND_ADDR / INFRA_HOST / ROCKETMQ_HOST"))
     if json_output:
         cmd_mod.print_json([
             {"name": r.name, "status": r.status, "message": r.message,
@@ -157,12 +162,12 @@ def _cmd_help(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 
 
 def _cmd_compose(root: Path, args: argparse.Namespace) -> int:
-    passthrough = _strip_dash(args.args)
+    passthrough = cmd_mod.strip_leading_dash(args.args)
     if not passthrough:
         raise DevError("用法：./dev compose -- <docker compose 参数...>")
-    compose_env = cmd_mod.light_compose_env(root)
+    # 不注入占位 env：缺密钥时让 Compose 自然报错，避免用假密码创建容器
     return compose(root, passthrough, profiles=None, capture=False,
-                   check=False, progress=False, env=compose_env).returncode
+                   check=False, progress=False, env=None).returncode
 
 
 # ---- facts 命令：需要 facts + catalog（+ env）----
@@ -220,7 +225,8 @@ def _facts_stop(ctx: FactsCtx) -> int:
 @_facts_handler(needs_compose_env=True)
 def _facts_restart(ctx: FactsCtx) -> int:
     cmd_mod.do_restart(ctx.root, ctx.facts, ctx.args.services,
-                       recreate=ctx.args.recreate, compose_env=ctx.compose_env)
+                       recreate=ctx.args.recreate, compose_env=ctx.compose_env,
+                       env=ctx.env, catalog=ctx.catalog)
     return 0
 
 
@@ -279,7 +285,7 @@ def _run_facts_command(root: Path, cmd: str, args: argparse.Namespace,
         facts, catalog = _load_context(root, env)
     except DevError as exc:
         if cmd == "doctor":
-            return _doctor_without_facts(root, json_output)
+            return _doctor_without_facts(root, json_output, cause=str(exc))
         raise DevError(str(exc)) from None
     compose_env = (cmd_mod.light_compose_env(root, facts.required)
                    if getattr(handler, "_needs_compose_env", False) else None)

@@ -23,6 +23,7 @@ from .checks import (
     check_invariants,
     check_memory,
     check_ports,
+    check_rocketmq_host,
     check_runtime,
     conflict_errors,
     preflight_up,
@@ -231,12 +232,26 @@ def do_stop(root: Path, facts: Facts, catalog: Catalog,
 
 def do_restart(root: Path, facts: Facts, services: list[str],
                recreate: bool = False,
-               compose_env: dict[str, str] | None = None) -> None:
+               compose_env: dict[str, str] | None = None,
+               env: Env | None = None,
+               catalog: Catalog | None = None) -> None:
     unknown = [svc for svc in services if svc not in facts.services]
     if unknown:
         raise DevError(
             f"未知服务：{', '.join(unknown)}；可用：{', '.join(sorted(facts.services))}")
     if recreate:
+        if compose_env is not None:
+            raise DevError(
+                "缺少 .env 必填密钥，拒绝使用占位值重建容器；"
+                "先运行 ./dev init 补齐密钥")
+        if env is not None and catalog is not None:
+            selected = facts.closure(services)
+            errors = preflight_up(root, facts, env, catalog, selected,
+                                  force=False)
+            if errors:
+                raise DevError(
+                    "重建前检查未通过：\n"
+                    + "\n".join(f"  - {e}" for e in errors))
         compose(root, ["up", "-d", "--wait", "--wait-timeout", "300",
                        "--force-recreate", *services],
                 profiles=["*"], capture=False, check=True, env=compose_env)
@@ -366,8 +381,10 @@ def generate_secret(kind: str) -> str:
 
 
 def _format_env_value(value: str) -> str:
+    # 双引号内需转义反斜杠、引号、$（Compose dotenv 会做变量展开）与控制字符
     escaped = (value.replace("\\", "\\\\").replace('"', '\\"')
-               .replace("\n", "\\n"))
+               .replace("$", "\\$").replace("\n", "\\n")
+               .replace("\r", "\\r").replace("\t", "\\t"))
     return f'"{escaped}"'
 
 
@@ -507,6 +524,7 @@ def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
     results += check_images(facts, catalog)
     results += check_ports(facts)
     results += check_memory(facts)
+    results += check_rocketmq_host(env, running_services(facts.project))
     if json_output:
         print_json([
             {"name": r.name, "status": r.status, "message": r.message,
@@ -521,7 +539,6 @@ def _exec_or_logs(root: Path, args: list[str], service: str,
 
     success_hint 为 None 时用 exec 专用文案（含子进程退出码）。
     """
-    """exec/logs 的共享形状：非零退出时区分「未知服务」与「未运行」。"""
     compose_env = light_compose_env(root)
     proc = compose(root, args, profiles=["*"], capture=False, check=False,
                    env=compose_env)
@@ -539,8 +556,13 @@ def _exec_or_logs(root: Path, args: list[str], service: str,
 
 # ==================== 轻量直通命令（exec / logs / clean，不加载 facts） ====================
 
+def strip_leading_dash(args: list[str]) -> list[str]:
+    """去掉 argparse REMAINDER 捕获到的前导 `--`。"""
+    return args[1:] if args and args[0] == "--" else args
+
+
 def run_exec(root: Path, service: str, raw_cmd: list[str]) -> int:
-    command = raw_cmd[1:] if raw_cmd and raw_cmd[0] == "--" else raw_cmd
+    command = strip_leading_dash(raw_cmd)
     if not command:
         raise DevError("用法：./dev exec <服务> -- <命令...>")
     tty = sys.stdin.isatty() and sys.stdout.isatty()

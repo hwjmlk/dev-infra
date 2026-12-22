@@ -6,6 +6,7 @@ import base64
 import binascii
 import ipaddress
 import re
+import socket
 import stat
 import sys
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ KNOWN_DEFAULTS = {
     "admin", "root", "guest", "changeme", "password", "123456",
 }
 _URL_SAFE_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
-# RFC 主机名/IPv4 形态，validate_infra_host 与 validate_bind_addr 共用
+# RFC 主机名/IPv4 形态，validate_infra_host / validate_rocketmq_host 共用
 _HOSTNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -123,41 +124,72 @@ def _weak_reason(value: str, name: str = "") -> str | None:
     return None
 
 
-def validate_infra_host(value: str) -> str | None:
-    """INFRA_HOST 不是合法主机名/IPv4 时返回错误信息。"""
+def validate_host_value(name: str, value: str) -> str | None:
+    """主机名/IPv4 变量校验（INFRA_HOST / ROCKETMQ_HOST 共用）。"""
     if not value:
         return None
     if len(value) > 253 or not _HOSTNAME_RE.match(value):
-        return "INFRA_HOST 必须是合法主机名或 IPv4（不能包含空白、/、|、&、: 等字符）"
+        return f"{name} 必须是合法主机名或 IPv4（不能包含空白、/、|、&、: 等字符）"
     try:
         ipaddress.IPv4Address(value)
     except ValueError:
         # 主机名标签不能以 '-' 开头/结尾，且不允许 '..'。
         if ".." in value or any(label.startswith("-") or label.endswith("-")
                                 for label in value.split(".")):
-            return "INFRA_HOST 主机名格式非法"
+            return f"{name} 主机名格式非法"
     return None
 
 
+def validate_infra_host(value: str) -> str | None:
+    """INFRA_HOST 不是合法主机名/IPv4 时返回错误信息。"""
+    return validate_host_value("INFRA_HOST", value)
+
+
+def validate_rocketmq_host(value: str) -> str | None:
+    """ROCKETMQ_HOST 不是合法主机名/IPv4 时返回错误信息。"""
+    return validate_host_value("ROCKETMQ_HOST", value)
+
+
 def validate_bind_addr(value: str) -> str | None:
+    """BIND_ADDR 只接受 IPv4（Compose 端口语法不接受主机名/localhost）。"""
     if not value:
-        return None
-    if value == "localhost":
         return None
     try:
         ipaddress.IPv4Address(value)
-        return None
     except ValueError:
-        pass
-    if len(value) > 253 or not _HOSTNAME_RE.match(value):
-        return "BIND_ADDR 必须是 IPv4 地址或主机名（如 127.0.0.1、0.0.0.0）"
+        return "BIND_ADDR 必须是 IPv4 地址（如 127.0.0.1、0.0.0.0）"
     return None
 
 
 def is_loopback_bind(value: str) -> bool:
-    if value in ("localhost", "127.0.0.1", "::1"):
+    try:
+        return ipaddress.IPv4Address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_loopback_host(value: str) -> bool:
+    if value == "localhost":
         return True
-    return value.startswith("127.")
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def host_env_errors(env: Env) -> list[str]:
+    """在调用 docker compose config 之前校验主机/绑定类变量。"""
+    errors: list[str] = []
+    for name, validator in (
+        ("BIND_ADDR", validate_bind_addr),
+        ("INFRA_HOST", validate_infra_host),
+        ("ROCKETMQ_HOST", validate_rocketmq_host),
+    ):
+        value = env.get(name) or ""
+        err = validator(value)
+        if err:
+            errors.append(err)
+    return errors
 
 
 def _check_example_template(root: Path, required: dict[str, str],
@@ -267,31 +299,70 @@ def _check_compose_variable_hygiene(env: Env, facts: Facts,
 
 
 def _check_bind_and_host(env: Env) -> list[CheckResult]:
-    """BIND_ADDR 与 INFRA_HOST 的合法性及组合暴露面提示。"""
+    """BIND_ADDR、INFRA_HOST、ROCKETMQ_HOST 的合法性及组合暴露面提示。"""
     results: list[CheckResult] = []
-    bind = env.get("BIND_ADDR")
-    if bind:
-        err = validate_bind_addr(bind)
-        if err:
-            results.append(CheckResult("BIND_ADDR", "FAIL", err,
-                                       "改成 127.0.0.1（仅本机）或 0.0.0.0（局域网）"))
-        elif not is_loopback_bind(bind):
-            results.append(CheckResult(
-                "端口绑定", "WARN",
-                f"BIND_ADDR={bind}：数据库与管理台将暴露到非回环网卡",
-                "仅在本机使用时改为 127.0.0.1；共享时确认防火墙与访问控制"))
-    infra = env.get("INFRA_HOST")
-    if infra:
-        err = validate_infra_host(infra)
-        if err:
-            results.append(CheckResult("INFRA_HOST", "FAIL", err,
-                                       "设为宿主机 LAN IP（如 192.168.1.100）或删除"))
-        elif not bind or is_loopback_bind(bind):
-            results.append(CheckResult(
-                "局域网地址", "WARN",
-                f"已设置 INFRA_HOST={infra}，但端口仍只绑定回环地址",
-                "局域网访问需同时设置 BIND_ADDR=0.0.0.0 并 ./dev up 重建容器"))
+    bind = env.get("BIND_ADDR") or ""
+    bind_err = validate_bind_addr(bind)
+    bind_ok = bool(bind) and not bind_err
+    if bind_err:
+        results.append(CheckResult("BIND_ADDR", "FAIL", bind_err,
+                                   "改成 127.0.0.1（仅本机）或 0.0.0.0（局域网）"))
+    elif bind_ok and not is_loopback_bind(bind):
+        results.append(CheckResult(
+            "端口绑定", "WARN",
+            f"BIND_ADDR={bind}：数据库与管理台将暴露到非回环网卡",
+            "仅在本机使用时改为 127.0.0.1；共享时确认防火墙与访问控制"))
+
+    infra = env.get("INFRA_HOST") or ""
+    infra_err = validate_infra_host(infra)
+    if infra_err:
+        results.append(CheckResult("INFRA_HOST", "FAIL", infra_err,
+                                   "设为宿主机 LAN IP（如 192.168.1.100）或删除"))
+    elif infra and (not bind or is_loopback_bind(bind)):
+        results.append(CheckResult(
+            "局域网地址", "WARN",
+            f"已设置 INFRA_HOST={infra}，但端口仍只绑定回环地址",
+            "局域网访问需同时设置 BIND_ADDR=0.0.0.0 并 ./dev up 重建容器"))
+    elif bind_ok and not is_loopback_bind(bind) and (
+            not infra or _is_loopback_host(infra)):
+        results.append(CheckResult(
+            "局域网地址", "WARN",
+            f"BIND_ADDR={bind} 已暴露到非回环网卡，但 INFRA_HOST 仍为 "
+            f"{infra or '默认 localhost'}，Kafka/RocketMQ 广播地址仍是回环",
+            "局域网访问请同时设置 INFRA_HOST=<宿主机 LAN IP>"))
+
+    rmq = env.get("ROCKETMQ_HOST") or ""
+    rmq_err = validate_rocketmq_host(rmq)
+    if rmq_err:
+        results.append(CheckResult("ROCKETMQ_HOST", "FAIL", rmq_err,
+                                   "设为宿主机可解析的地址，或删除使用默认 "
+                                   "host.docker.internal"))
+    elif rmq and _is_loopback_host(rmq):
+        results.append(CheckResult(
+            "ROCKETMQ_HOST", "WARN",
+            f"ROCKETMQ_HOST={rmq}：容器内 rocketmq-dashboard 无法访问 broker",
+            "删除以使用默认 host.docker.internal，并在宿主机 /etc/hosts 添加 "
+            "127.0.0.1 host.docker.internal；或设为宿主机 LAN IP 且 BIND_ADDR=0.0.0.0"))
     return results
+
+
+def check_rocketmq_host(env: Env, running: list[str] | None = None
+                        ) -> list[CheckResult]:
+    """宿主机能否解析 RocketMQ broker 广播地址（显式设置或 broker 运行时检查）。"""
+    explicit = bool(env.get("ROCKETMQ_HOST"))
+    broker_running = running is not None and "rocketmq-broker" in running
+    if not explicit and not broker_running:
+        return []
+    host = env.get("ROCKETMQ_HOST") or "host.docker.internal"
+    try:
+        socket.getaddrinfo(host, None)
+    except OSError:
+        return [CheckResult(
+            "RocketMQ 地址", "WARN",
+            f"宿主机无法解析 {host}，宿主机上的 Java 客户端连不上 broker",
+            "在宿主机 /etc/hosts 添加 127.0.0.1 host.docker.internal；"
+            "或设置 ROCKETMQ_HOST=<宿主机 LAN IP> 并 BIND_ADDR=0.0.0.0")]
+    return [CheckResult("RocketMQ 地址", "PASS", f"宿主机可解析 {host}")]
 
 
 def check_env_file(root: Path, env: Env, facts: Facts) -> list[CheckResult]:

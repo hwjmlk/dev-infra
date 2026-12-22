@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -135,6 +136,50 @@ class CliIntegrationTest(unittest.TestCase):
             proc = self._run(root, "up", "db", "--dry-run")
             self.assertEqual(proc.returncode, 1)
             self.assertIn("缺少 .env", proc.stderr)
+        finally:
+            shutil.rmtree(root)
+
+    def test_compose_config_structure_regressions(self) -> None:
+        root = _copy_repo()
+        try:
+            shutil.copy2(root / ".env.example", root / ".env")
+            proc = subprocess.run(
+                ["docker", "compose", "--profile", "*", "config", "--format", "json"],
+                cwd=str(root), text=True, capture_output=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cfg = json.loads(proc.stdout)
+            services = cfg["services"]
+            mongo_express = services["mongo-express"]
+            self.assertIn("/status", " ".join(
+                mongo_express["healthcheck"]["test"]))
+            kafka = services["kafka"]
+            self.assertIn("localhost:29092", " ".join(
+                kafka["healthcheck"]["test"]))
+            self.assertEqual(kafka["environment"].get("CLUSTER_ID"),
+                             "5L6g3nShT-eMCtK--X86sw")
+            self.assertNotIn("KAFKA_CLUSTER_ID", kafka["environment"])
+            rocketmq = services["rocketmq-broker"]
+            self.assertEqual(rocketmq["environment"].get("ROCKETMQ_HOST"),
+                             "host.docker.internal")
+            rustfs_env = services["rustfs"]["environment"]
+            self.assertIn("RUSTFS_ACCESS_KEY", rustfs_env)
+            self.assertIn("RUSTFS_SECRET_KEY", rustfs_env)
+            for name, svc in services.items():
+                self.assertNotIn(":latest", svc["image"], name)
+                self.assertTrue(svc["image"].rsplit(":", 1)[-1], name)
+        finally:
+            shutil.rmtree(root)
+
+    def test_doctor_bad_bind_addr_reports_cause(self) -> None:
+        root = _copy_repo()
+        try:
+            shutil.copy2(root / ".env.example", root / ".env")
+            (root / ".env").chmod(0o600)
+            with (root / ".env").open("a", encoding="utf-8") as handle:
+                handle.write("BIND_ADDR=localhost\n")
+            proc = self._run(root, "doctor")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("BIND_ADDR 必须是 IPv4", proc.stdout)
         finally:
             shutil.rmtree(root)
 

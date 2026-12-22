@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from devinfra.errors import DevError
 from devinfra.facts import (
     Facts,
     Service,
@@ -146,8 +147,9 @@ class BuildFactsTest(unittest.TestCase):
 
     def test_expand_unknown_target(self) -> None:
         facts = build_facts(self.interpolated, self.raw)
-        with self.assertRaises(Exception):
+        with self.assertRaises(DevError) as ctx:
             facts.expand(["nope"])
+        self.assertIn("未知目标", str(ctx.exception))
 
     def test_reverse_dependents_ignores_unrelated(self) -> None:
         facts = Facts(

@@ -16,13 +16,17 @@ from devinfra.checks import (
     check_invariants,
     check_memory,
     check_ports,
+    check_rocketmq_host,
     conflict_errors,
+    host_env_errors,
     is_loopback_bind,
     validate_bind_addr,
     validate_infra_host,
+    validate_rocketmq_host,
 )
-from devinfra.commands import do_down, do_init, do_stop, endpoints
+from devinfra.commands import do_down, do_init, do_restart, do_stop, endpoints
 from devinfra.envfile import Env
+from devinfra.errors import DevError
 from devinfra.facts import Facts, Port, Service, VarRef
 
 
@@ -109,12 +113,33 @@ class SecretPolicyTest(unittest.TestCase):
         self.assertIsNotNone(validate_infra_host("192.168.1.100/"))
         self.assertIsNotNone(validate_infra_host("a b"))
         self.assertIsNotNone(validate_infra_host("a|b"))
+        self.assertIsNone(validate_rocketmq_host("192.168.1.100"))
+        self.assertIsNone(validate_rocketmq_host("host.docker.internal"))
+        self.assertIsNotNone(validate_rocketmq_host("a|b"))
         self.assertIsNone(validate_bind_addr("127.0.0.1"))
         self.assertIsNone(validate_bind_addr("0.0.0.0"))
         self.assertIsNotNone(validate_bind_addr("0.0.0.0:3306"))
+        self.assertIsNotNone(validate_bind_addr("localhost"))
+        self.assertIsNotNone(validate_bind_addr("example.com"))
+        self.assertIsNotNone(validate_bind_addr("127.1"))
         self.assertTrue(is_loopback_bind("127.0.0.1"))
-        self.assertTrue(is_loopback_bind("localhost"))
+        self.assertTrue(is_loopback_bind("127.0.0.2"))
+        self.assertFalse(is_loopback_bind("localhost"))
         self.assertFalse(is_loopback_bind("0.0.0.0"))
+        errors = host_env_errors(Env(
+            {"BIND_ADDR": "localhost", "INFRA_HOST": "bad host",
+             "ROCKETMQ_HOST": "a|b"}, {}))
+        self.assertEqual(len(errors), 3)
+
+    def test_rocketmq_host_check(self) -> None:
+        with mock.patch("devinfra.checks.socket.getaddrinfo",
+                        side_effect=OSError("not found")):
+            results = check_rocketmq_host(Env({"ROCKETMQ_HOST": "no-such-host"}, {}))
+        self.assertEqual(results[0].status, "WARN")
+        with mock.patch("devinfra.checks.socket.getaddrinfo", return_value=[]):
+            results = check_rocketmq_host(Env({}, {}), running=["rocketmq-broker"])
+        self.assertEqual(results[0].status, "PASS")
+        self.assertEqual(check_rocketmq_host(Env({}, {}), running=[]), [])
 
 
 class EnvCheckTest(unittest.TestCase):
@@ -189,7 +214,7 @@ class CatalogAndChecksTest(unittest.TestCase):
     def test_endpoints_use_explicit_metadata(self) -> None:
         facts = make_facts()
         catalog = make_catalog()
-        # nacos ports are deliberately reversed: URI/UI must still resolve.
+        # nacos 端口故意逆序声明：URI/UI 仍须正确解析。
         eps = endpoints(facts, catalog, "nacos")
         self.assertEqual(eps, [
             ("uri", "nacos://localhost:8848"),
@@ -205,7 +230,7 @@ class CatalogAndChecksTest(unittest.TestCase):
         facts = make_facts()
         catalog = make_catalog()
         issues = catalog_issues(catalog, facts)
-        # conflicts references minio/rustfs which are not in synthetic facts.
+        # conflicts 引用了合成 facts 中不存在的 minio/rustfs。
         self.assertTrue(any("互斥组" in r.name for r in issues))
         clean = Catalog(services=catalog.services)
         self.assertEqual([r.status for r in catalog_issues(clean, facts)], ["PASS"])
@@ -326,8 +351,9 @@ class InitTest(unittest.TestCase):
             first = Env.load(root, process_values={}).file_values
             self.assertEqual(set(first), set(required))
             self.assertTrue(first["NACOS_AUTH_TOKEN"])
-            with self.assertRaises(Exception):
+            with self.assertRaises(DevError) as ctx:
                 do_init(root)
+            self.assertIn("拒绝覆盖", str(ctx.exception))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 do_init(root, force=True)
@@ -347,8 +373,58 @@ class InitTest(unittest.TestCase):
         (root / ".env").write_text("A=1\n", encoding="utf-8")
         with mock.patch("devinfra.commands.load_required",
                         return_value={"A_PASSWORD": "desc"}):
-            with self.assertRaises(Exception):
+            with self.assertRaises(DevError) as ctx:
                 do_init(root, rotate_secrets=True)
+            self.assertIn("--force", str(ctx.exception))
+
+    def test_init_force_roundtrips_special_chars(self) -> None:
+        root = Path(tempfile.mkdtemp())
+        required = {"MYSQL_ROOT_PASSWORD": "desc", "NACOS_AUTH_TOKEN": "desc"}
+        values = {
+            "MYSQL_ROOT_PASSWORD": "pa$word\\slash\"quote\ttab",
+            "NACOS_AUTH_TOKEN": "line1\nline2$HOME",
+        }
+
+        def quote(value: str) -> str:
+            escaped = (value.replace("\\", "\\\\").replace('"', '\\"')
+                       .replace("$", "\\$").replace("\n", "\\n")
+                       .replace("\t", "\\t"))
+            return f'"{escaped}"'
+
+        content = "".join(f"{name}={quote(value)}\n"
+                          for name, value in values.items())
+        (root / ".env").write_text(content, encoding="utf-8")
+        with mock.patch("devinfra.commands.load_required", return_value=required), \
+                mock.patch("devinfra.commands.secret_descriptions", return_value={}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                do_init(root, force=True)
+        after = Env.load(root, process_values={}).file_values
+        self.assertEqual(after, values)
+
+
+class RestartTest(unittest.TestCase):
+    def test_recreate_refuses_placeholder_env(self) -> None:
+        facts = make_facts()
+        with mock.patch("devinfra.commands.compose") as comp:
+            with self.assertRaises(DevError) as ctx:
+                do_restart(Path("/tmp"), facts, ["mysql"], recreate=True,
+                           compose_env={"MYSQL_ROOT_PASSWORD": "teardown-placeholder"})
+        comp.assert_not_called()
+        self.assertIn("缺少 .env", str(ctx.exception))
+
+    def test_recreate_preflights_when_env_and_catalog_given(self) -> None:
+        facts = make_facts()
+        catalog = make_catalog()
+        env = Env({"MYSQL_ROOT_PASSWORD": "Kq9vT2mX7pL4sN8wR3yB6c"}, {})
+        with mock.patch("devinfra.commands.preflight_up",
+                        return_value=["内存预算: 超限"]) as pre, \
+                mock.patch("devinfra.commands.compose") as comp:
+            with self.assertRaises(DevError) as ctx:
+                do_restart(Path("/tmp"), facts, ["mysql"], recreate=True,
+                           compose_env=None, env=env, catalog=catalog)
+        comp.assert_not_called()
+        pre.assert_called_once()
+        self.assertIn("重建前检查未通过", str(ctx.exception))
 
 
 if __name__ == "__main__":

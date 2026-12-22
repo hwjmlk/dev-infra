@@ -142,7 +142,7 @@ def parse_vars(text: str) -> list[VarRef]:
         elif op == "?":
             kind, value = "required", arg
         else:
-            # `${VAR:+alt}` and plain `${VAR}` are references, not required.
+            # `${VAR:+alt}` 与普通 `${VAR}` 只是引用，不是必填变量。
             kind, value = "plain", ""
         refs.append(VarRef(name, kind, value))
     return refs
