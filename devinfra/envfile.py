@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .facts import VAR_EXPR
+# Compose 插值表达式语法在此定义（本模块是解析底层）；facts.py 引用它提取变量。
+VAR_EXPR = re.compile(
+    r"\$\$"
+    r"|\$\{(?P<braced>[A-Za-z_]\w*)(?:(?P<colon>:?)(?P<op>[-?+])(?P<arg>[^}]*))?\}"
+    r"|\$(?P<bare>[A-Za-z_]\w*)"
+)
 
 SENSITIVE_NAME = re.compile(r"(PASSWORD|PASSWD|TOKEN|SECRET|KEY)", re.I)
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .envfile import VAR_EXPR
 from .errors import DevError
 
 MIN_PYTHON = (3, 11)
@@ -17,11 +18,6 @@ MIN_COMPOSE = (2, 20)
 MEMORY_RATIO = 0.9
 CORE_GROUP = "core"
 
-VAR_EXPR = re.compile(
-    r"\$\$"
-    r"|\$\{(?P<braced>[A-Za-z_]\w*)(?:(?P<colon>:?)(?P<op>[-?+])(?P<arg>[^}]*))?\}"
-    r"|\$(?P<bare>[A-Za-z_]\w*)"
-)
 _KIND_RANK = {"plain": 1, "default": 2, "required": 3}
 
 
