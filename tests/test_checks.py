@@ -21,7 +21,7 @@ from devinfra.checks import (
     validate_bind_addr,
     validate_infra_host,
 )
-from devinfra.commands import do_init, endpoints
+from devinfra.commands import do_down, do_init, do_stop, endpoints
 from devinfra.envfile import Env
 from devinfra.facts import Facts, Port, Service, VarRef
 
@@ -275,6 +275,41 @@ class CatalogAndChecksTest(unittest.TestCase):
                 name="big", image="x:1", memory=8 * 1024 ** 3,
                 memory_label="8g", ports=(), depends=(), profiles=())
             self.assertEqual(check_memory(facts, ["big"])[0].status, "FAIL")
+
+
+class TeardownMessageTest(unittest.TestCase):
+    """特征测试：down/stop 的成功文案是对外行为，重构不得改动。"""
+
+    def test_down_targeted_message_says_containers(self) -> None:
+        facts = make_facts()
+        catalog = make_catalog()
+        out = io.StringIO()
+        with mock.patch("devinfra.commands.running_services", return_value=[]), \
+                mock.patch("devinfra.commands.compose") as comp, \
+                contextlib.redirect_stdout(out):
+            do_down(Path("/tmp"), facts, catalog, ["mysql"])
+        self.assertEqual(comp.call_args[0][1][:3], ["rm", "-sf", "mysql"])
+        self.assertIn("已移除 1 个服务容器", out.getvalue())
+
+    def test_stop_targeted_message(self) -> None:
+        facts = make_facts()
+        catalog = make_catalog()
+        out = io.StringIO()
+        with mock.patch("devinfra.commands.running_services", return_value=[]), \
+                mock.patch("devinfra.commands.compose"), \
+                contextlib.redirect_stdout(out):
+            do_stop(Path("/tmp"), facts, catalog, ["mysql"])
+        self.assertIn("已停止 1 个服务：mysql", out.getvalue())
+
+    def test_down_whole_stack_message(self) -> None:
+        facts = make_facts()
+        catalog = make_catalog()
+        out = io.StringIO()
+        with mock.patch("devinfra.commands.compose") as comp, \
+                contextlib.redirect_stdout(out):
+            do_down(Path("/tmp"), facts, catalog, [])
+        self.assertEqual(comp.call_args[0][1], ["down", "--remove-orphans"])
+        self.assertIn("数据卷保留", out.getvalue())
 
 
 class InitTest(unittest.TestCase):

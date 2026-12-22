@@ -169,52 +169,64 @@ def do_up(root: Path, facts: Facts, env: Env, catalog: Catalog,
         print(line)
 
 
+@dataclass(frozen=True)
+class _TeardownMode:
+    """down/stop 的模式差异：命令、文案与依赖保护措辞全在此声明。"""
+    whole_action: list[str]        # 无目标时的 compose 子命令
+    per_service_action: list[str]  # 有目标时的 compose 子命令前缀
+    verb: str                      # 依赖保护提示里的动词（移除/停止）
+    whole_msg: str                 # 整栈成功文案
+    targeted_msg: str              # 定向成功文案模板（{n}=数量 {names}=列表）
+
+
+_DOWN_MODE = _TeardownMode(
+    whole_action=["down", "--remove-orphans"],
+    per_service_action=["rm", "-sf"],
+    verb="移除",
+    whole_msg="已停止并移除项目全部容器与网络（数据卷保留）",
+    targeted_msg="已移除 {n} 个服务容器：{names}")
+
+_STOP_MODE = _TeardownMode(
+    whole_action=["stop"],
+    per_service_action=["stop"],
+    verb="停止",
+    whole_msg="已停止项目全部容器（数据卷保留）",
+    targeted_msg="已停止 {n} 个服务：{names}")
+
+
 def _teardown(root: Path, facts: Facts, catalog: Catalog,
               targets: list[str] | None, force: bool,
-              compose_env: dict[str, str] | None, *,
-              action: str, verb: str, whole_msg: str,
-              per_service_action: list[str]) -> None:
-    """down/stop 的共享形状：整栈分支、反向依赖保护、按选择执行。
-
-    down 无目标时用 `down --remove-orphans`；有目标时按服务用
-    per_service_action（down 用 rm -sf，stop 用 stop）。
-    """
+              compose_env: dict[str, str] | None,
+              mode: _TeardownMode) -> None:
+    """down/stop 的共享形状：整栈分支、反向依赖保护、按选择执行。"""
     if not targets:
-        args = [action]
-        if action == "down":
-            args.append("--remove-orphans")
-        compose(root, args, profiles=["*"], capture=False, check=True,
-                env=compose_env)
-        print(whole_msg)
+        compose(root, mode.whole_action, profiles=["*"], capture=False,
+                check=True, env=compose_env)
+        print(mode.whole_msg)
         return
     selected, _ = resolve_targets(facts, catalog, targets)
     dependents = facts.reverse_dependents(
         selected, running_services(facts.project, strict=False))
     if dependents and not force:
-        raise DevError("以下运行中服务依赖将被" + verb + "的服务："
+        raise DevError("以下运行中服务依赖将被" + mode.verb + "的服务："
                        + ", ".join(dependents)
-                       + "\n先停止它们，或加 --force 强制" + verb)
-    compose(root, [*per_service_action, *selected], profiles=["*"],
+                       + "\n先停止它们，或加 --force 强制" + mode.verb)
+    compose(root, [*mode.per_service_action, *selected], profiles=["*"],
             capture=False, check=True, env=compose_env)
-    print(f"已{verb} {len(selected)} 个服务：{', '.join(selected)}")
+    print(mode.targeted_msg.format(n=len(selected),
+                                   names=", ".join(selected)))
 
 
 def do_down(root: Path, facts: Facts, catalog: Catalog,
             targets: list[str] | None, force: bool = False,
             compose_env: dict[str, str] | None = None) -> None:
-    _teardown(root, facts, catalog, targets, force, compose_env,
-              action="down", verb="移除",
-              whole_msg="已停止并移除项目全部容器与网络（数据卷保留）",
-              per_service_action=["rm", "-sf"])
+    _teardown(root, facts, catalog, targets, force, compose_env, _DOWN_MODE)
 
 
 def do_stop(root: Path, facts: Facts, catalog: Catalog,
             targets: list[str] | None, force: bool = False,
             compose_env: dict[str, str] | None = None) -> None:
-    _teardown(root, facts, catalog, targets, force, compose_env,
-              action="stop", verb="停止",
-              whole_msg="已停止项目全部容器（数据卷保留）",
-              per_service_action=["stop"])
+    _teardown(root, facts, catalog, targets, force, compose_env, _STOP_MODE)
 
 
 def do_restart(root: Path, facts: Facts, services: list[str],

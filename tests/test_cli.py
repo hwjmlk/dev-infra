@@ -8,6 +8,7 @@ from unittest import mock
 
 from devinfra import cli
 from devinfra import commands
+from devinfra.envfile import Env
 from devinfra.errors import DevError
 
 
@@ -63,6 +64,21 @@ class LightCommandTest(unittest.TestCase):
         self.assertEqual(comp.call_args.kwargs["env"], {"A": "placeholder"})
         self.assertEqual(comp.call_args[0][1],
                          ["down", "-v", "--remove-orphans"])
+
+
+class LoadContextRootCauseTest(unittest.TestCase):
+    """特征测试：compose config 失败的根因不得被泛化报错吞掉。"""
+
+    def test_config_failure_keeps_compose_stderr_root_cause(self) -> None:
+        cause = "docker compose config 失败：\nno image specified for service 'x'"
+        with mock.patch("devinfra.cli.load_catalog", return_value=None), \
+                mock.patch("devinfra.cli.load_facts",
+                           side_effect=DevError(cause)), \
+                mock.patch("devinfra.cli.cmd_mod.light_compose_env",
+                           return_value=None):
+            with self.assertRaises(DevError) as ctx:
+                cli._load_context(Path("/tmp"), Env({}, {}))
+        self.assertIn("no image specified", str(ctx.exception))
 
 
 if __name__ == "__main__":

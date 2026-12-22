@@ -1,8 +1,10 @@
 """dev-infra 命令行入口：参数解析与命令分发。
 
-main 只负责骨架：解析参数 → 按命令取上下文 → 调处理器 → 统一错误处理。
-每条命令的处理器是一个接收 (root, parser, args) 的小函数，
-按所需上下文分三档注册（轻命令 / facts 命令 / 需 compose_env 的命令）。
+分发结构：两类命令，各一张分发表。
+- 轻命令（init/exec/...）：main 里的 handlers 字典，签名 (root, args)。
+- facts 命令（doctor/up/...）：FACTS_HANDLERS 字典，签名 (FactsCtx)；
+  处理器用 @_facts_handler(needs_compose_env=...) 声明是否需要占位 env。
+main 负责：解析参数 → 按命令取上下文 → 查表调用 → 统一错误处理。
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import argparse
 import os
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from .catalog import Catalog, load_catalog
@@ -35,14 +38,15 @@ def _load_context(root: Path, env: Env) -> tuple[Facts, Catalog]:
     catalog = load_catalog(root)
     try:
         facts = load_facts(root)
-    except DevError:
+    except DevError as exc:
         # 缺失/空密钥会让 `compose config` 失败，用占位值重试，
         # 让只读命令与 .env 检查仍可用。
         compose_env = cmd_mod.light_compose_env(root)
         if compose_env is None:
+            # 密钥齐全说明失败根因不是缺密钥，带上原始 stderr 细节。
             raise DevError(
-                "compose 配置不可读且 .env 必填密钥齐全，"
-                "请检查 compose.yaml / catalog.toml") from None
+                f"compose 配置不可读且 .env 必填密钥齐全，"
+                f"请检查 compose.yaml / catalog.toml\n根因：{exc}") from None
         facts = load_facts(root, extra_env=compose_env)
     return facts, catalog
 
@@ -125,7 +129,7 @@ def _strip_dash(args: list[str]) -> list[str]:
     return args[1:] if args and args[0] == "--" else args
 
 
-def _doctor_without_facts(root: Path, env: Env, json_output: bool) -> int:
+def _doctor_without_facts(root: Path, json_output: bool) -> int:
     results = check_runtime()
     results.append(CheckResult(
         "compose 配置", "FAIL",
@@ -163,62 +167,125 @@ def _cmd_compose(root: Path, args: argparse.Namespace) -> int:
 
 # ---- facts 命令：需要 facts + catalog（+ env）----
 
+
+@dataclass
+class FactsCtx:
+    """facts 类命令的共享上下文（在 main 中一次装配）。"""
+    root: Path
+    args: argparse.Namespace
+    env: Env
+    json_output: bool
+    facts: Facts
+    catalog: Catalog
+    compose_env: dict[str, str] | None = None  # 仅 teardown/restart/pull 用
+
+
+def _facts_handler(needs_compose_env: bool = False):
+    """注册 facts 命令处理器：声明是否需要占位 compose_env。"""
+
+    def wrap(fn):
+        fn._needs_compose_env = needs_compose_env
+        return fn
+    return wrap
+
+
+@_facts_handler()
+def _facts_doctor(ctx: FactsCtx) -> int:
+    return cmd_mod.do_doctor(ctx.root, ctx.facts, ctx.env, ctx.catalog,
+                             json_output=ctx.json_output)
+
+
+@_facts_handler()
+def _facts_up(ctx: FactsCtx) -> int:
+    cmd_mod.do_up(ctx.root, ctx.facts, ctx.env, ctx.catalog, ctx.args.targets,
+                  force=ctx.args.force, dry_run=ctx.args.dry_run,
+                  timeout=ctx.args.wait_timeout)
+    return 0
+
+
+@_facts_handler(needs_compose_env=True)
+def _facts_down(ctx: FactsCtx) -> int:
+    cmd_mod.do_down(ctx.root, ctx.facts, ctx.catalog, ctx.args.targets,
+                    force=ctx.args.force, compose_env=ctx.compose_env)
+    return 0
+
+
+@_facts_handler(needs_compose_env=True)
+def _facts_stop(ctx: FactsCtx) -> int:
+    cmd_mod.do_stop(ctx.root, ctx.facts, ctx.catalog, ctx.args.targets,
+                    force=ctx.args.force, compose_env=ctx.compose_env)
+    return 0
+
+
+@_facts_handler(needs_compose_env=True)
+def _facts_restart(ctx: FactsCtx) -> int:
+    cmd_mod.do_restart(ctx.root, ctx.facts, ctx.args.services,
+                       recreate=ctx.args.recreate, compose_env=ctx.compose_env)
+    return 0
+
+
+@_facts_handler()
+def _facts_ps(ctx: FactsCtx) -> int:
+    return cmd_mod.print_ps(ctx.facts, ctx.catalog, ctx.env,
+                            json_output=ctx.json_output)
+
+
+@_facts_handler()
+def _facts_urls(ctx: FactsCtx) -> int:
+    return cmd_mod.print_urls(ctx.facts, ctx.catalog, ctx.env,
+                              ctx.args.targets, show_all=ctx.args.all,
+                              json_output=ctx.json_output)
+
+
+@_facts_handler(needs_compose_env=True)
+def _facts_pull(ctx: FactsCtx) -> int:
+    selected = (cmd_mod.resolve_targets(ctx.facts, ctx.catalog,
+                                        ctx.args.targets)[0]
+                if ctx.args.targets else sorted(ctx.facts.services))
+    compose(ctx.root, ["pull", *selected], profiles=["*"], capture=False,
+            check=True, env=ctx.compose_env)
+    print(f"已拉取 {len(selected)} 个镜像：{', '.join(selected)}")
+    return 0
+
+
+@_facts_handler()
+def _facts_env(ctx: FactsCtx) -> int:
+    return cmd_mod.print_env(ctx.facts, ctx.env, json_output=ctx.json_output)
+
+
+@_facts_handler()
+def _facts_versions(ctx: FactsCtx) -> int:
+    return cmd_mod.print_versions(ctx.facts, json_output=ctx.json_output)
+
+
+FACTS_HANDLERS: dict[str, Callable[[FactsCtx], int]] = {
+    "doctor": _facts_doctor,
+    "up": _facts_up,
+    "down": _facts_down,
+    "stop": _facts_stop,
+    "restart": _facts_restart,
+    "ps": _facts_ps,
+    "urls": _facts_urls,
+    "pull": _facts_pull,
+    "env": _facts_env,
+    "versions": _facts_versions,
+}
+
+
 def _run_facts_command(root: Path, cmd: str, args: argparse.Namespace,
                        env: Env, json_output: bool) -> int:
+    handler = FACTS_HANDLERS[cmd]
     try:
         facts, catalog = _load_context(root, env)
     except DevError as exc:
         if cmd == "doctor":
-            return _doctor_without_facts(root, env, json_output)
+            return _doctor_without_facts(root, json_output)
         raise DevError(str(exc)) from None
-
-    compose_env: dict[str, str] | None = None
-    if cmd in ("down", "stop", "restart", "pull"):
-        compose_env = cmd_mod.light_compose_env(root, facts.required)
-
-    if cmd == "doctor":
-        return cmd_mod.do_doctor(root, facts, env, catalog,
-                                 json_output=json_output)
-    if cmd == "up":
-        cmd_mod.do_up(root, facts, env, catalog, args.targets,
-                      force=args.force, dry_run=args.dry_run,
-                      timeout=args.wait_timeout)
-        return 0
-    if cmd == "down":
-        cmd_mod.do_down(root, facts, catalog, args.targets,
-                        force=args.force, compose_env=compose_env)
-        return 0
-    if cmd == "stop":
-        cmd_mod.do_stop(root, facts, catalog, args.targets,
-                        force=args.force, compose_env=compose_env)
-        return 0
-    if cmd == "restart":
-        cmd_mod.do_restart(root, facts, args.services,
-                           recreate=args.recreate, compose_env=compose_env)
-        return 0
-    if cmd == "ps":
-        return cmd_mod.print_ps(facts, catalog, env, json_output=json_output)
-    if cmd == "urls":
-        return cmd_mod.print_urls(facts, catalog, env, args.targets,
-                                  show_all=args.all, json_output=json_output)
-    if cmd == "pull":
-        selected = (cmd_mod.resolve_targets(facts, catalog, args.targets)[0]
-                    if args.targets else sorted(facts.services))
-        compose(root, ["pull", *selected], profiles=["*"], capture=False,
-                check=True, env=compose_env)
-        print(f"已拉取 {len(selected)} 个镜像：{', '.join(selected)}")
-        return 0
-    if cmd == "env":
-        return cmd_mod.print_env(facts, env, json_output=json_output)
-    if cmd == "versions":
-        return cmd_mod.print_versions(facts, json_output=json_output)
-    return 1
-
-
-FACTS_COMMANDS = frozenset({
-    "doctor", "up", "down", "stop", "restart", "ps", "urls", "pull",
-    "env", "versions",
-})
+    compose_env = (cmd_mod.light_compose_env(root, facts.required)
+                   if getattr(handler, "_needs_compose_env", False) else None)
+    return handler(FactsCtx(root=root, args=args, env=env,
+                            json_output=json_output, facts=facts,
+                            catalog=catalog, compose_env=compose_env))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -242,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if cmd in handlers:
             return handlers[cmd](root, args)
-        if cmd not in FACTS_COMMANDS:
+        if cmd not in FACTS_HANDLERS:
             parser.print_help()
             return 0
         env = Env.load(root)
