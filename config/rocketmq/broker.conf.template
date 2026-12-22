@@ -1,6 +1,6 @@
 # RocketMQ broker 配置模板（只读挂载为容器内 /home/rocketmq/conf/broker.conf.template）
-# 启动脚本把 brokerIP1 替换为 INFRA_HOST（默认 host.docker.internal）后写入实际 broker.conf；
-# 切换局域网地址请改 .env 的 INFRA_HOST，不要改这里。详见 docs/pitfalls.md。
+# 启动脚本把 brokerIP1 替换为 ROCKETMQ_HOST（默认 host.docker.internal）后写入实际 broker.conf；
+# 切换局域网地址请改 .env 的 ROCKETMQ_HOST，不要改这里。详见 docs/pitfalls.md。
 
 brokerClusterName = DefaultCluster
 brokerName = broker-a

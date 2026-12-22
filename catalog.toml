@@ -6,7 +6,8 @@
 s3 = ["minio", "rustfs"]
 
 [allow_latest]
-services = ["redisinsight"]
+# 所有镜像均已钉到具体版本；如确需临时豁免 latest，再在此列出服务名
+services = []
 
 # ---------- core ----------
 [services.mysql]

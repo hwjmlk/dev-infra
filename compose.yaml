@@ -3,7 +3,7 @@
 # - 入口：./dev（运行时事实只读本文件）
 # - 展示元数据（URI / UI / 互斥组 / allow_latest）：catalog.toml
 # - 踩坑与兼容说明：docs/pitfalls.md
-# - 端口默认只绑定 127.0.0.1；局域网共享需设置 BIND_ADDR=0.0.0.0 与 INFRA_HOST
+# - 端口默认只绑定 127.0.0.1（BIND_ADDR 只接受 IPv4）；局域网共享需设置 BIND_ADDR=0.0.0.0 与 INFRA_HOST
 # - 分组名 = profile 名；无 profile 的服务归入 core 组（默认栈）
 
 name: dev-infra
@@ -20,7 +20,8 @@ x-common-logging: &common-logging
 services:
   # ---------- 默认栈 core ----------
   mysql:
-    image: mysql:8.4
+    # 8.4 为 LTS 线，固定到当前 patch（不追 9.x）
+    image: mysql:8.4.13
     logging: *common-logging
     ports:
       - "${BIND_ADDR:-127.0.0.1}:${MYSQL_PORT:-3306}:3306"
@@ -45,14 +46,16 @@ services:
       start_period: 30s
 
   redis:
-    image: redis:8.2
+    # 8.2 为长期维护分支，固定到当前 patch
+    image: redis:8.2.13
     logging: *common-logging
     ports:
       - "${BIND_ADDR:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     environment:
       <<: *common-env
       REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}", "--appendonly", "yes"]
+    # 由 sh 读取环境变量后 exec，避免密码出现在 compose config 与容器 argv
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes"]
     volumes:
       - redis-data:/data
     mem_limit: 256m
@@ -86,7 +89,9 @@ services:
       start_period: 30s
 
   mongodb:
-    image: mongo:8.3
+    # 8.3 为当前稳定线，固定到当前 patch（不追 9.x）；
+    # 与已有 8.3 数据卷（FCV 8.3）直接兼容，避免降级到 8.0 触发 FCV 不兼容
+    image: mongo:8.3.18
     logging: *common-logging
     profiles: ["db"]
     ports:
@@ -127,7 +132,8 @@ services:
       ME_CONFIG_BASICAUTH_PASSWORD: ${MONGO_ROOT_PASSWORD}
     mem_limit: 256m
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8081/ || exit 1"]
+      # / 受 Basic Auth 保护返回 401；/status 在鉴权前返回 200
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8081/status || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -163,7 +169,7 @@ services:
 
   # ---------- mq ----------
   rabbitmq:
-    image: rabbitmq:4.4-management
+    image: rabbitmq:4.4.2-management
     logging: *common-logging
     profiles: ["mq"]
     ports:
@@ -185,7 +191,8 @@ services:
       start_period: 60s
 
   kafka:
-    # Kafka 4.x 仅支持 KRaft；CLUSTER_ID 固定以兼容持久卷
+    # Kafka 4.x 仅支持 KRaft；镜像只读取 CLUSTER_ID（不是 KAFKA_CLUSTER_ID），
+    # 值必须与已有数据卷内 meta.properties 一致
     image: apache/kafka:4.3.2
     logging: *common-logging
     profiles: ["mq"]
@@ -194,7 +201,7 @@ services:
     environment:
       <<: *common-env
       KAFKA_NODE_ID: 1
-      KAFKA_CLUSTER_ID: V_DYOrelTW-B2arHvNvKbw
+      CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://${INFRA_HOST:-localhost}:${KAFKA_PORT:-9092}
@@ -215,7 +222,8 @@ services:
       - kafka-data:/var/lib/kafka/data
     mem_limit: 1.5g
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      # 走内部 PLAINTEXT listener，不受宿主机 KAFKA_PORT 覆盖影响
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list >/dev/null 2>&1"]
       interval: 15s
       timeout: 10s
       retries: 8
@@ -269,14 +277,16 @@ services:
       rocketmq-namesrv:
         condition: service_healthy
     ports:
-      # 10911 写入 broker.conf 向客户端广播，宿主机映射固定
+      # 10911 写入 broker.conf 向客户端广播；10909/10912 由 dashboard 经
+      # host.docker.internal 访问，三者的宿主机映射都必须固定
       - "${BIND_ADDR:-127.0.0.1}:10911:10911"
-      - "${BIND_ADDR:-127.0.0.1}:${ROCKETMQ_BROKER_VIP_PORT:-10909}:10909"
-      - "${BIND_ADDR:-127.0.0.1}:${ROCKETMQ_BROKER_HA_PORT:-10912}:10912"
+      - "${BIND_ADDR:-127.0.0.1}:10909:10909"
+      - "${BIND_ADDR:-127.0.0.1}:10912:10912"
     environment:
       <<: *common-env
       NAMESRV_ADDR: rocketmq-namesrv:9876
-      INFRA_HOST: ${INFRA_HOST:-host.docker.internal}
+      # broker 广播地址独立于 INFRA_HOST（默认 host.docker.internal 供容器内 dashboard 访问）
+      ROCKETMQ_HOST: ${ROCKETMQ_HOST:-host.docker.internal}
       JAVA_OPT_EXT: "-server -Xms512m -Xmx512m -Xmn256m"
     # 官方镜像需由模板生成 broker.conf；此处包装后 exec mqbroker，并故意不挂 store 卷
     command:
@@ -289,9 +299,9 @@ services:
           if [ -d "$$d" ]; then rmq_home="$$d"; break; fi
         done
         [ -n "$$rmq_home" ] || { echo "rocketmq home not found" >&2; exit 1; }
-        host="$${INFRA_HOST:-host.docker.internal}"
+        host="$${ROCKETMQ_HOST:-host.docker.internal}"
         case "$$host" in
-          *[!A-Za-z0-9._:-]*) echo "invalid INFRA_HOST: $$host" >&2; exit 1 ;;
+          *[!A-Za-z0-9._:-]*) echo "invalid ROCKETMQ_HOST: $$host" >&2; exit 1 ;;
         esac
         sed "s|^brokerIP1 = .*|brokerIP1 = $$host|" \
           /home/rocketmq/conf/broker.conf.template > "$$rmq_home/conf/broker.conf"
@@ -333,7 +343,8 @@ services:
 
   # ---------- search ----------
   elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:9.2.3
+    # 9.2 已 EOL；选 9.5 稳定线当前 patch（不追刚发布的 9.6.0）
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.8
     logging: *common-logging
     profiles: ["search"]
     ports:
@@ -354,7 +365,8 @@ services:
       start_period: 60s
 
   kibana:
-    image: docker.elastic.co/kibana/kibana:9.2.3
+    # 与 Elasticsearch 保持同一版本
+    image: docker.elastic.co/kibana/kibana:9.5.8
     logging: *common-logging
     profiles: ["search"]
     depends_on:
@@ -376,7 +388,8 @@ services:
 
   # ---------- tx ----------
   seata:
-    image: apache/seata-server:2.6.0
+    # 默认 tag 内置 JDK 8；jdk21 变体为 Temurin 21 LTS，不追 jdk25
+    image: apache/seata-server:2.6.0.jdk21
     logging: *common-logging
     profiles: ["tx"]
     ports:
@@ -395,7 +408,8 @@ services:
 
   # ---------- observe ----------
   prometheus:
-    image: prom/prometheus:v3.17.0
+    # 3.13 为 LTS 分支（3.17 非 LTS 且 EOL 更早）；旧 TSDB 卷回退兼容已实测
+    image: prom/prometheus:v3.13.7
     logging: *common-logging
     profiles: ["observe"]
     ports:
@@ -461,7 +475,8 @@ services:
       start_period: 20s
 
   rustfs:
-    # tag 不带 v 前缀；宿主机 19000/19001 避开 Portainer 的 9000
+    # 保持 1.0 稳定线当前 patch（不追 1.1.0）；tag 不带 v 前缀；
+    # 宿主机 19000/19001 避开 Portainer 的 9000
     image: rustfs/rustfs:1.0.7
     logging: *common-logging
     profiles: ["rustfs"]
@@ -470,8 +485,9 @@ services:
       - "${BIND_ADDR:-127.0.0.1}:${RUSTFS_CONSOLE_PORT:-19001}:9001"
     environment:
       <<: *common-env
-      RUSTFS_ROOT_USER: ${RUSTFS_ROOT_USER:-rustfsadmin}
-      RUSTFS_ROOT_PASSWORD: ${RUSTFS_ROOT_PASSWORD:?请在 .env 中设置 RUSTFS_ROOT_PASSWORD}
+      # .env 变量名保持 RUSTFS_ROOT_* 兼容既有配置；容器内用 1.0.7 已支持的新变量名
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ROOT_USER:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${RUSTFS_ROOT_PASSWORD:?请在 .env 中设置 RUSTFS_ROOT_PASSWORD}
     volumes:
       - rustfs-data:/data
       - rustfs-logs:/logs
@@ -485,7 +501,8 @@ services:
 
   # ---------- web ----------
   nginx:
-    image: nginx:1.31.11
+    # 1.30 为 stable 分支（1.31 为 mainline）
+    image: nginx:1.30.9
     logging: *common-logging
     profiles: ["web"]
     ports:
@@ -538,8 +555,8 @@ services:
       start_period: 20s
 
   redisinsight:
-    # 纯管理台，catalog.toml 中 allow_latest 豁免
-    image: redis/redisinsight:latest
+    # 固定到当前稳定版本，不再使用 latest
+    image: redis/redisinsight:3.12.0
     logging: *common-logging
     profiles: ["admin"]
     ports:
