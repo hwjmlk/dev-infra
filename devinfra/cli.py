@@ -1,4 +1,9 @@
-"""dev-infra 命令行入口：参数解析与命令分发。"""
+"""dev-infra 命令行入口：参数解析与命令分发。
+
+main 只负责骨架：解析参数 → 按命令取上下文 → 调处理器 → 统一错误处理。
+每条命令的处理器是一个接收 (root, parser, args) 的小函数，
+按所需上下文分三档注册（轻命令 / facts 命令 / 需 compose_env 的命令）。
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from .catalog import Catalog, load_catalog
@@ -135,6 +141,88 @@ def _doctor_without_facts(root: Path, env: Env, json_output: bool) -> int:
     return 0 if cmd_mod.print_results(results) else 1
 
 
+# ---- 轻命令：只需要 root 与 args，不加载 .env / facts ----
+
+def _cmd_help(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if not args.topic:
+        parser.print_help()
+        return 0
+    try:
+        parser.parse_args([args.topic, "--help"])
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return 0
+
+
+def _cmd_compose(root: Path, args: argparse.Namespace) -> int:
+    passthrough = _strip_dash(args.args)
+    if not passthrough:
+        raise DevError("用法：./dev compose -- <docker compose 参数...>")
+    compose_env = cmd_mod.light_compose_env(root)
+    return compose(root, passthrough, profiles=None, capture=False,
+                   check=False, progress=False, env=compose_env).returncode
+
+
+# ---- facts 命令：需要 facts + catalog（+ env）----
+
+def _run_facts_command(root: Path, cmd: str, args: argparse.Namespace,
+                       env: Env, json_output: bool) -> int:
+    try:
+        facts, catalog = _load_context(root, env)
+    except DevError as exc:
+        if cmd == "doctor":
+            return _doctor_without_facts(root, env, json_output)
+        raise DevError(str(exc)) from None
+
+    compose_env: dict[str, str] | None = None
+    if cmd in ("down", "stop", "restart", "pull"):
+        compose_env = cmd_mod.light_compose_env(root, facts.required)
+
+    if cmd == "doctor":
+        return cmd_mod.do_doctor(root, facts, env, catalog,
+                                 json_output=json_output)
+    if cmd == "up":
+        cmd_mod.do_up(root, facts, env, catalog, args.targets,
+                      force=args.force, dry_run=args.dry_run,
+                      timeout=args.wait_timeout)
+        return 0
+    if cmd == "down":
+        cmd_mod.do_down(root, facts, catalog, args.targets,
+                        force=args.force, compose_env=compose_env)
+        return 0
+    if cmd == "stop":
+        cmd_mod.do_stop(root, facts, catalog, args.targets,
+                        force=args.force, compose_env=compose_env)
+        return 0
+    if cmd == "restart":
+        cmd_mod.do_restart(root, facts, args.services,
+                           recreate=args.recreate, compose_env=compose_env)
+        return 0
+    if cmd == "ps":
+        return cmd_mod.print_ps(facts, catalog, env, json_output=json_output)
+    if cmd == "urls":
+        return cmd_mod.print_urls(facts, catalog, env, args.targets,
+                                  show_all=args.all, json_output=json_output)
+    if cmd == "pull":
+        selected = (cmd_mod.resolve_targets(facts, catalog, args.targets)[0]
+                    if args.targets else sorted(facts.services))
+        compose(root, ["pull", *selected], profiles=["*"], capture=False,
+                check=True, env=compose_env)
+        print(f"已拉取 {len(selected)} 个镜像：{', '.join(selected)}")
+        return 0
+    if cmd == "env":
+        return cmd_mod.print_env(facts, env, json_output=json_output)
+    if cmd == "versions":
+        return cmd_mod.print_versions(facts, json_output=json_output)
+    return 1
+
+
+FACTS_COMMANDS = frozenset({
+    "doctor", "up", "down", "stop", "restart", "ps", "urls", "pull",
+    "env", "versions",
+})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -143,83 +231,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     root = resolve_root()
     cmd = args.command
+    handlers: dict[str, Callable[[Path, argparse.Namespace], int]] = {
+        "init": lambda r, a: cmd_mod.do_init(
+            r, force=a.force, rotate_secrets=a.rotate_secrets),
+        "exec": lambda r, a: cmd_mod.run_exec(r, a.service, a.cmd),
+        "logs": lambda r, a: cmd_mod.run_logs(
+            r, a.service, a.follow, a.tail),
+        "clean": lambda r, a: cmd_mod.run_clean(r, a.yes),
+        "help": lambda r, a: _cmd_help(parser, a),
+        "compose": _cmd_compose,
+    }
     try:
-        if cmd == "help":
-            if not args.topic:
-                parser.print_help()
-                return 0
-            try:
-                parser.parse_args([args.topic, "--help"])
-            except SystemExit as exc:
-                return int(exc.code or 0)
+        if cmd in handlers:
+            return handlers[cmd](root, args)
+        if cmd not in FACTS_COMMANDS:
+            parser.print_help()
             return 0
-        if cmd == "init":
-            return cmd_mod.do_init(root, force=args.force,
-                                   rotate_secrets=args.rotate_secrets)
-        if cmd == "exec":
-            return cmd_mod.run_exec(root, args.service, args.cmd)
-        if cmd == "logs":
-            return cmd_mod.run_logs(root, args.service, args.follow, args.tail)
-        if cmd == "clean":
-            return cmd_mod.run_clean(root, args.yes)
-
         env = Env.load(root)
         json_output = bool(getattr(args, "json", False))
-
-        if cmd == "compose":
-            passthrough = _strip_dash(args.args)
-            if not passthrough:
-                raise DevError("用法：./dev compose -- <docker compose 参数...>")
-            compose_env = cmd_mod.light_compose_env(root)
-            return compose(root, passthrough, profiles=None, capture=False,
-                           check=False, progress=False, env=compose_env).returncode
-
-        try:
-            facts, catalog = _load_context(root, env)
-        except DevError as exc:
-            if cmd == "doctor":
-                return _doctor_without_facts(root, env, json_output)
-            raise DevError(str(exc)) from None
-
-        if cmd == "doctor":
-            return cmd_mod.do_doctor(root, facts, env, catalog,
-                                     json_output=json_output)
-        if cmd == "up":
-            cmd_mod.do_up(root, facts, env, catalog, args.targets,
-                          force=args.force, dry_run=args.dry_run,
-                          timeout=args.wait_timeout)
-            return 0
-        compose_env = cmd_mod.light_compose_env(root, facts.required)
-        if cmd == "down":
-            cmd_mod.do_down(root, facts, catalog, args.targets,
-                            force=args.force, compose_env=compose_env)
-            return 0
-        if cmd == "stop":
-            cmd_mod.do_stop(root, facts, catalog, args.targets,
-                            force=args.force, compose_env=compose_env)
-            return 0
-        if cmd == "restart":
-            cmd_mod.do_restart(root, facts, args.services,
-                               recreate=args.recreate, compose_env=compose_env)
-            return 0
-        if cmd == "ps":
-            return cmd_mod.print_ps(facts, catalog, env, json_output=json_output)
-        if cmd == "urls":
-            return cmd_mod.print_urls(facts, catalog, env, args.targets,
-                                      show_all=args.all, json_output=json_output)
-        if cmd == "pull":
-            selected = (cmd_mod.resolve_targets(facts, catalog, args.targets)[0]
-                        if args.targets else sorted(facts.services))
-            compose(root, ["pull", *selected], profiles=["*"], capture=False,
-                    check=True, env=compose_env)
-            print(f"已拉取 {len(selected)} 个镜像：{', '.join(selected)}")
-            return 0
-        if cmd == "env":
-            return cmd_mod.print_env(facts, env, json_output=json_output)
-        if cmd == "versions":
-            return cmd_mod.print_versions(facts, json_output=json_output)
-        parser.print_help()
-        return 0
+        return _run_facts_command(root, cmd, args, env, json_output)
     except DevError as exc:
         print(f"❌ {exc}", file=sys.stderr)
         return 1
