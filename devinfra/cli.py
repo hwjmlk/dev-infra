@@ -8,7 +8,6 @@ main 只负责骨架：解析参数 → 按命令取上下文 → 调处理器 �
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Callable
@@ -133,10 +132,9 @@ def _doctor_without_facts(root: Path, env: Env, json_output: bool) -> int:
         "无法读取 compose 配置（Docker CLI 不可用或 compose.yaml/catalog 有误）",
         "确认 docker 命令可用且 compose.yaml、catalog.toml 合法"))
     if json_output:
-        print(json.dumps([
+        cmd_mod.print_json([
             {"name": r.name, "status": r.status, "message": r.message,
-             "fix": r.fix} for r in results
-        ], ensure_ascii=False, indent=2))
+             "fix": r.fix} for r in results])
         return 1
     return 0 if cmd_mod.print_results(results) else 1
 

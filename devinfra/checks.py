@@ -40,8 +40,9 @@ KNOWN_DEFAULTS = {
     "admin", "root", "guest", "changeme", "password", "123456",
 }
 _URL_SAFE_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
-_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
-_BIND_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+# RFC 主机名/IPv4 形态，validate_infra_host 与 validate_bind_addr 共用
+_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
 @dataclass
@@ -126,7 +127,7 @@ def validate_infra_host(value: str) -> str | None:
     """INFRA_HOST 不是合法主机名/IPv4 时返回错误信息。"""
     if not value:
         return None
-    if len(value) > 253 or not _HOST_RE.match(value):
+    if len(value) > 253 or not _HOSTNAME_RE.match(value):
         return "INFRA_HOST 必须是合法主机名或 IPv4（不能包含空白、/、|、&、: 等字符）"
     try:
         ipaddress.IPv4Address(value)
@@ -148,7 +149,7 @@ def validate_bind_addr(value: str) -> str | None:
         return None
     except ValueError:
         pass
-    if len(value) > 253 or not _BIND_RE.match(value):
+    if len(value) > 253 or not _HOSTNAME_RE.match(value):
         return "BIND_ADDR 必须是 IPv4 地址或主机名（如 127.0.0.1、0.0.0.0）"
     return None
 

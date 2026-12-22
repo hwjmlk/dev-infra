@@ -47,6 +47,11 @@ from .errors import DevError
 from .facts import Facts, format_memory, load_required
 
 
+def print_json(data: Any) -> None:
+    """统一的 JSON 输出口径：中文原样、两格缩进。"""
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
 def display_width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
                for ch in text)
@@ -242,7 +247,7 @@ def print_urls(facts: Facts, catalog: Catalog, env: Env,
             for name in sorted(names)
             for kind, address in endpoints(facts, catalog, name, host)
         ]
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print_json(data)
         return 0
     lines = endpoint_lines(facts, catalog, names, host)
     if not lines:
@@ -279,7 +284,7 @@ def print_ps(facts: Facts, catalog: Catalog, env: Env,
             "endpoint": eps[0][1] if eps else "",
         })
     if json_output:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        print_json(rows)
         return 0
     print(f"  {pad('SERVICE', 18)} {pad('GROUP', 8)} {pad('STATE', 9)} "
           f"{pad('HEALTH', 10)} {pad('MEM', 5)} 端点")
@@ -297,7 +302,7 @@ def print_versions(facts: Facts, json_output: bool = False) -> int:
              "group": svc.group}
             for name, svc in sorted(facts.services.items())
         ]
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print_json(data)
         return 0
     print(f"  {pad('SERVICE', 18)} {pad('IMAGE', 62)} {pad('MEM', 5)} GROUP")
     for name, svc in sorted(facts.services.items()):
@@ -326,7 +331,7 @@ def print_env(facts: Facts, env: Env, json_output: bool = False) -> int:
                      "current": value or '""', "source": env.source(name)})
     rows.sort(key=lambda r: r["name"])
     if json_output:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        print_json(rows)
         return 0
     print(f"  {pad('变量', 30)} {pad('类型', 10)} {pad('默认', 26)} "
           f"{pad('当前', 26)} 来源")
@@ -449,11 +454,9 @@ def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
     results += check_ports(facts)
     results += check_memory(facts)
     if json_output:
-        print(json.dumps([
+        print_json([
             {"name": r.name, "status": r.status, "message": r.message,
-             "fix": r.fix}
-            for r in results
-        ], ensure_ascii=False, indent=2))
+             "fix": r.fix} for r in results])
         return 0 if not any(r.status == "FAIL" for r in results) else 1
     return 0 if print_results(results) else 1
 
