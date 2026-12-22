@@ -458,22 +458,34 @@ def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
     return 0 if print_results(results) else 1
 
 
-def run_exec(root: Path, service: str, raw_cmd: list[str]) -> int:
-    command = raw_cmd[1:] if raw_cmd and raw_cmd[0] == "--" else raw_cmd
-    if not command:
-        raise DevError("用法：./dev exec <服务> -- <命令...>")
+def _exec_or_logs(root: Path, args: list[str], service: str,
+                  success_hint: str) -> int:
+    """exec/logs 的共享形状：非零退出时区分「未知服务」与「未运行」。"""
     compose_env = light_compose_env(root)
-    tty = sys.stdin.isatty() and sys.stdout.isatty()
-    proc = compose(root, ["exec", "-it" if tty else "-T", service, *command],
-                   profiles=["*"], capture=False, check=False, env=compose_env)
+    proc = compose(root, args, profiles=["*"], capture=False, check=False,
+                   env=compose_env)
     if proc.returncode == 0:
         return 0
     known = compose_services(root, env=compose_env)
     if known and service not in known:
         raise DevError(f"未知服务：{service}；可用：{', '.join(sorted(known))}")
-    print(f"提示：{service} 可能未运行，或容器内命令退出码为 {proc.returncode}"
-          f"（先 ./dev ps 检查）", file=sys.stderr)
+    if success_hint is not None:
+        print(f"提示：{service} {success_hint}", file=sys.stderr)
+    else:
+        print(f"提示：{service} 可能未运行，或容器内命令退出码为 "
+              f"{proc.returncode}（先 ./dev ps 检查）", file=sys.stderr)
     return proc.returncode
+
+
+def run_exec(root: Path, service: str, raw_cmd: list[str]) -> int:
+    command = raw_cmd[1:] if raw_cmd and raw_cmd[0] == "--" else raw_cmd
+    if not command:
+        raise DevError("用法：./dev exec <服务> -- <命令...>")
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    # exec 的提示含子进程退出码，传 None 走共享形状里的专门文案。
+    return _exec_or_logs(
+        root, ["exec", "-it" if tty else "-T", service, *command], service,
+        None)  # type: ignore[arg-type]
 
 
 def run_logs(root: Path, service: str, follow: bool, tail: int | None) -> int:
@@ -485,16 +497,7 @@ def run_logs(root: Path, service: str, follow: bool, tail: int | None) -> int:
             raise DevError("--tail 不能为负数")
         log_args += ["--tail", str(tail)]
     log_args.append(service)
-    compose_env = light_compose_env(root)
-    proc = compose(root, log_args, profiles=["*"], capture=False, check=False,
-                   env=compose_env)
-    if proc.returncode == 0:
-        return 0
-    known = compose_services(root, env=compose_env)
-    if known and service not in known:
-        raise DevError(f"未知服务：{service}；可用：{', '.join(sorted(known))}")
-    print(f"提示：{service} 可能未运行（先 ./dev ps 检查）", file=sys.stderr)
-    return proc.returncode
+    return _exec_or_logs(root, log_args, service, "可能未运行（先 ./dev ps 检查）")
 
 
 def run_clean(root: Path, yes: bool) -> int:
