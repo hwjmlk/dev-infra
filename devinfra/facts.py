@@ -233,6 +233,79 @@ def _parse_raw_port(text: str) -> tuple[int, str, int]:
     return container, var_name, var_default
 
 
+def _resolve_service_ports(rawsvc: dict[str, Any],
+                           svc: dict[str, Any]) -> tuple[tuple[Port, ...],
+                                                         dict[str, int]]:
+    """合并原始与插值后的端口列表，返回 (Port 元组, {端口变量: 默认端口})。
+
+    容器端口与宿主机变量来自原始条目；宿主机实际端口取插值结果。
+    """
+    interp_by_target: dict[int, dict[str, Any]] = {}
+    for entry in svc.get("ports") or []:
+        if isinstance(entry, dict) and entry.get("target") is not None:
+            interp_by_target[int(entry["target"])] = entry
+    ports: list[Port] = []
+    port_vars: dict[str, int] = {}
+    for entry in rawsvc.get("ports") or []:
+        if isinstance(entry, dict):
+            published = str(entry.get("published") or "")
+            target = int(entry.get("target") or 0)
+            container, var, var_default = _parse_raw_port(f"{published}:{target}")
+        else:
+            container, var, var_default = _parse_raw_port(entry)
+        if not container:
+            continue
+        resolved = interp_by_target.get(container)
+        host = container
+        if resolved is not None:
+            pub = str(resolved.get("published") or "")
+            if pub.isdigit():
+                host = int(pub)
+        ports.append(Port(host=host, container=container,
+                          host_var=var, host_default=var_default))
+        if var:
+            port_vars.setdefault(var, var_default or host)
+    return tuple(ports), port_vars
+
+
+def _parse_memory(svc: dict[str, Any]) -> int:
+    try:
+        return int(str(svc.get("mem_limit")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_depends(svc: dict[str, Any]) -> tuple[str, ...]:
+    depends_raw = svc.get("depends_on") or {}
+    if isinstance(depends_raw, dict):
+        return tuple(sorted(
+            dep for dep, cfg in depends_raw.items()
+            if (cfg or {}).get("required", True)))
+    return tuple(sorted(str(d) for d in depends_raw))
+
+
+def _build_service(name: str, rawsvc: dict[str, Any],
+                   svc: dict[str, Any]) -> tuple[Service, dict[str, int]]:
+    """从原始/插值后的服务配置构建 Service（及端口变量映射）。"""
+    ports, port_vars = _resolve_service_ports(rawsvc, svc)
+    mem = _parse_memory(svc)
+    healthcheck = svc.get("healthcheck")
+    service = Service(
+        name=name,
+        image=str(svc.get("image") or ""),
+        memory=mem,
+        memory_label=format_memory(mem) if mem else "—",
+        ports=ports,
+        depends=_parse_depends(svc),
+        profiles=tuple(str(p) for p in (svc.get("profiles") or [])),
+        has_healthcheck="healthcheck" in svc,
+        healthcheck_disabled=bool(
+            isinstance(healthcheck, dict) and healthcheck.get("disable")),
+        has_logging="logging" in svc,
+    )
+    return service, port_vars
+
+
 def build_facts(interpolated: dict[str, Any], raw: dict[str, Any]) -> Facts:
     project = str(interpolated.get("name") or "")
     interp_services = interpolated.get("services") or {}
@@ -242,63 +315,10 @@ def build_facts(interpolated: dict[str, Any], raw: dict[str, Any]) -> Facts:
     port_vars: dict[str, int] = {}
 
     for name in sorted(raw_services):
-        rawsvc = raw_services[name] or {}
-        svc = interp_services.get(name) or {}
-        profiles = tuple(str(p) for p in (svc.get("profiles") or []))
-
-        interp_by_target: dict[int, dict[str, Any]] = {}
-        for entry in svc.get("ports") or []:
-            if isinstance(entry, dict) and entry.get("target") is not None:
-                interp_by_target[int(entry["target"])] = entry
-        ports: list[Port] = []
-        for entry in rawsvc.get("ports") or []:
-            if isinstance(entry, dict):
-                published = str(entry.get("published") or "")
-                target = int(entry.get("target") or 0)
-                container, var, var_default = _parse_raw_port(f"{published}:{target}")
-            else:
-                container, var, var_default = _parse_raw_port(entry)
-            if not container:
-                continue
-            resolved = interp_by_target.get(container)
-            host = container
-            if resolved is not None:
-                pub = str(resolved.get("published") or "")
-                if pub.isdigit():
-                    host = int(pub)
-            ports.append(Port(host=host, container=container,
-                              host_var=var, host_default=var_default))
-            if var:
-                port_vars.setdefault(var, var_default or host)
-
-        try:
-            mem = int(str(svc.get("mem_limit")))
-        except (TypeError, ValueError):
-            mem = 0
-        depends_raw = svc.get("depends_on") or {}
-        if isinstance(depends_raw, dict):
-            depends = tuple(sorted(
-                dep for dep, cfg in depends_raw.items()
-                if (cfg or {}).get("required", True)))
-        else:
-            depends = tuple(sorted(str(d) for d in depends_raw))
-
-        healthcheck = svc.get("healthcheck")
-        has_healthcheck = "healthcheck" in svc
-        healthcheck_disabled = bool(
-            isinstance(healthcheck, dict) and healthcheck.get("disable"))
-        services[name] = Service(
-            name=name,
-            image=str(svc.get("image") or ""),
-            memory=mem,
-            memory_label=format_memory(mem) if mem else "—",
-            ports=tuple(ports),
-            depends=depends,
-            profiles=profiles,
-            has_healthcheck=has_healthcheck,
-            healthcheck_disabled=healthcheck_disabled,
-            has_logging="logging" in svc,
-        )
+        service, svc_port_vars = _build_service(
+            name, raw_services[name] or {}, interp_services.get(name) or {})
+        services[name] = service
+        port_vars.update(svc_port_vars)
 
     if not services:
         raise DevError("compose.yaml 中没有解析到任何服务")
