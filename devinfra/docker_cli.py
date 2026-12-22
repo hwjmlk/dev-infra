@@ -11,7 +11,6 @@ import subprocess
 from pathlib import Path
 
 from .errors import DevError
-from .facts import load_required
 
 PORT_MAP_RE = re.compile(r":(\d+)->(\d+)/")
 DOCKER_PROXY_HINTS = ("docker", "vpnkit", "orbstack", "kiri", "qemu", "lima", "colima")
@@ -215,10 +214,18 @@ def placeholder_env(root: Path,
     """给只需配置插值的 compose 命令用的环境变量。
 
     供拆除/只读命令使用：.env 缺失或不完整时也能停止、查看已有容器。
+    required 是 compose 必填变量名集合（由调用方从 facts 层取得）；
+    为 None 时回退到读取 `docker compose config --no-interpolate`。
     """
+    names = list(required) if required is not None else _required_names(root)
     env = dict(os.environ)
-    names = load_required(root) if required is None else required
     for name in names:
         if not env.get(name):
             env[name] = "teardown-placeholder"
     return env
+
+
+def _required_names(root: Path) -> list[str]:
+    # 延迟导入避免 docker_cli(底层) → facts(高层) 的模块倒置。
+    from .facts import load_required
+    return list(load_required(root))
