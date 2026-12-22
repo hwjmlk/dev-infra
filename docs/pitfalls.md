@@ -3,28 +3,50 @@
 `compose.yaml` 中各中间件在 macOS + Docker Desktop / Kiri 下的实测注意事项。
 运行时事实以 `compose.yaml` 为准，展示元数据以 `catalog.toml` 为准；通用约定见 `README.md`。
 
+## 版本策略
+
+- 固定到**稳定分支的当前 patch**（LTS / 长期维护线 / stable），不追大版本与刚发布的新分支。
+- 例：MySQL 8.4.13（8.4 LTS，不升 9.x）、Redis 8.2.13（8.2 维护线）、MongoDB 8.3.18（当前稳定线，
+  与既有 FCV 8.3 数据卷直接兼容）、Kafka 4.3.2（不跳 4.4.0）、RustFS 1.0.7（不跳 1.1.0）、
+  Elasticsearch/Kibana 9.5.8（9.2 已 EOL）、Prometheus v3.13.7（LTS，从 3.17 回退）、
+  Seata 2.6.0.jdk21（Temurin 21 LTS）、nginx 1.30.9（stable）、RabbitMQ 4.4.2-management、
+  RedisInsight 3.12.0。
+- 所有镜像均钉到具体版本，`catalog.toml` 的 `allow_latest` 为空。
+
 ## RocketMQ
 
 - `command` 必须使用官方关键字（`nameserver` / `broker`），不能写 `sh mqbroker`；镜像 ENTRYPOINT
   按 `$1` 分派，写错会绕过配置加载路径，broker 启动即 exit 255
   （`ScheduleMessageService.configFilePath` NPE）。
 - broker 需要由模板生成 `broker.conf`，因此用 `bash -c` 包装后 `exec` 镜像内 `mqbroker`。启动脚本
-  检查 `/home/rocketmq/rocketmq-*` 目录存在，并用 `INFRA_HOST` 生成 `brokerIP1`。
+  检查 `/home/rocketmq/rocketmq-*` 目录存在，并用 `ROCKETMQ_HOST`（默认 `host.docker.internal`，
+  与 `INFRA_HOST` 解耦）生成 `brokerIP1`。
 - `brokerIP1` 不能填容器内网 IP（172.x），否则宿主机客户端连不上（表现为 namesrv 正常、broker
-  已起但发消息超时）；默认 `host.docker.internal`，`docker-mac-net.local` 在 Kiri 容器内解析失败。
+  已起但发消息超时）；`docker-mac-net.local` 在 Kiri 容器内解析失败。也不能填 `localhost`：宿主机
+  可连，但容器内 `rocketmq-dashboard` 会连到它自己，报 `RemotingConnectException`。
+- 默认 `host.docker.internal` 在 Kiri 容器内可解析（网关地址），但**宿主机本身通常无法解析**。
+  宿主机上的 Java 客户端有两种访问方式：
+  1. 推荐：宿主机 `/etc/hosts` 增加 `127.0.0.1 host.docker.internal`（不影响容器内 DNS）；
+  2. 备选：`.env` 设置 `BIND_ADDR=0.0.0.0` 与 `ROCKETMQ_HOST=<宿主机 LAN IP>`（同时设置
+     `INFRA_HOST` 同值供 urls/Kafka 使用），供局域网访问。
+  `./dev doctor` 在显式设置 `ROCKETMQ_HOST` 或 broker 运行时检查宿主机能否解析并给出 WARN。
 - 故意不挂 `/home/rocketmq/store` 卷：挂载会导致 broker exit 255，本地调试数据留在容器可写层，
   `./dev down` 后丢失。
 - `rocketmq-dashboard` 容器内实际监听 **8082**（不是镜像 EXPOSE 的 8080）；镜像自带 `VOLUME /tmp`，
   用 `tmpfs: /tmp` 覆盖避免匿名卷。
-- broker 主端口 10911 写入 `broker.conf` 广播，固定不可改；冲突时需停止占用进程。
+- broker 的 10911 写入 `broker.conf` 广播，10909/10912 由 `rocketmq-dashboard` 经
+  `host.docker.internal` 访问，三者宿主机映射均固定不可覆盖；冲突时需停止占用进程。
 
 ## Kafka
 
-- 4.x 只支持 KRaft（ZK 已在 4.0 移除）；使用 `apache/kafka` 镜像，`CLUSTER_ID` 必须写死，
-  否则第二次启动时卷内 `meta.properties` 冲突，直接 exit 1。
+- 4.x 只支持 KRaft（ZK 已在 4.0 移除）；使用 `apache/kafka` 镜像。镜像入口只读取 `CLUSTER_ID`
+  （**不是** `KAFKA_CLUSTER_ID`，写错会被忽略），必须写死为 `5L6g3nShT-eMCtK--X86sw` 以匹配已有
+  数据卷内 `meta.properties` 的 `cluster.id`；否则启动时 cluster.id 不一致或第二次启动 exit 1。
 - `QUORUM_VOTERS` 主机名必须是容器服务名 `kafka`；`ADVERTISED_LISTENERS` 同时提供内网
   `kafka:29092` 与宿主机 `${INFRA_HOST:-localhost}:${KAFKA_PORT:-9092}`；`LISTENERS` 必须同时包含
-  CONTROLLER(9093) 与 PLAINTEXT(9092)。
+  CONTROLLER(9093) 与 PLAINTEXT(29092)。
+- healthcheck 必须走内部 PLAINTEXT listener `localhost:29092`：若用 `localhost:9092`，覆盖
+  `KAFKA_PORT` 后广播地址变成 `localhost:<KAFKA_PORT>`，容器内无监听，健康检查会超时。
 - 镜像自带的 `/etc/kafka/secrets`、`/mnt/shared/config` 用 tmpfs 挂掉，避免产生匿名卷。
 
 ## Nacos
@@ -39,25 +61,39 @@
 
 - **PostgreSQL 18+**：镜像改为 `pg_ctlcluster` 布局，卷必须挂到 `/var/lib/postgresql`，挂
   `/var/lib/postgresql/data` 会直接拒绝启动。
-- **MySQL**：healthcheck 通过 `MYSQL_PWD` 环境变量配合 `mysqladmin ping`，避免密码暴露在进程参数。
-- **MongoDB / mongo-express**：`MONGO_ROOT_PASSWORD` 会直接拼进 mongo-express 的 MongoDB URL，
-  必须使用 URL-safe 字符（`./dev init` 生成值满足，`doctor` 也会校验）。mongo-express 已启用
-  Basic Auth，用户名 `MONGO_EXPRESS_USER`（默认 `admin`），密码复用 `MONGO_ROOT_PASSWORD`。
+- **MySQL**：8.4 为 LTS 线，固定 `8.4.13`；healthcheck 通过 `MYSQL_PWD` 环境变量配合
+  `mysqladmin ping`，避免密码暴露在进程参数。
+- **Redis**：`command` 用 `sh -c 'exec redis-server --requirepass "$$REDIS_PASSWORD" ...'`，
+  密码不出现在 `docker compose config` 与容器 argv；容器环境变量本身仍可见（本机开发可接受）。
+- **MongoDB**：固定 `8.3.18`（当前稳定线 patch）。MongoDB 不能直接降级大版本：现有数据卷
+  FCV 为 8.3 时用 `mongo:8.0.x` 启动会 exit 62（`UPGRADE PROBLEM ... version "8.3"`）。如确需
+  降到 8.0，必须先用 8.3 启动并执行
+  `db.adminCommand({setFeatureCompatibilityVersion: "8.0", confirm: true})`，再切换 8.0 镜像。
+- **mongo-express**：`MONGO_ROOT_PASSWORD` 会直接拼进 mongo-express 的 MongoDB URL，必须使用
+  URL-safe 字符（`./dev init` 生成值满足，`doctor` 也会校验）。已启用 Basic Auth，用户名
+  `MONGO_EXPRESS_USER`（默认 `admin`），密码复用 `MONGO_ROOT_PASSWORD`。healthcheck 必须探活
+  `/status`（鉴权前返回 200），探活 `/` 会被 Basic Auth 拦成 401 导致始终 unhealthy。
 
 ## 对象存储
 
 - 官方 `minio/minio` 已下架，改用社区版 `pgsty/silo`（保留官方 entrypoint 与 `MINIO_*` 变量）；
   与 `rustfs` 二选一，互斥组定义在 `catalog.toml`，同时选中会被 `./dev up` 拒绝。
-- `rustfs` 的 Docker Hub tag 不带 `v` 前缀；宿主机默认 19000/19001（9000 留给 Portainer）。
+- `rustfs` 保持 1.0 稳定线（`1.0.7`），Docker Hub tag 不带 `v` 前缀；宿主机默认 19000/19001
+  （9000 留给 Portainer）。`.env` 中变量名保持 `RUSTFS_ROOT_USER`/`RUSTFS_ROOT_PASSWORD` 兼容
+  既有配置，compose 内映射为镜像已支持的 `RUSTFS_ACCESS_KEY`/`RUSTFS_SECRET_KEY`。
 
 ## 健康检查与日志
 
-- MySQL 用 `mysqladmin ping`（密码走 `MYSQL_PWD`）；nacos / rocketmq-namesrv / broker / seata /
-  nginx 采用 TCP 端口探活，只说明端口已监听，不代表业务完全就绪，需要强就绪保证时结合日志与业务探活。
+- MySQL 用 `mysqladmin ping`（密码走 `MYSQL_PWD`）；mongo-express 用 `/status`；Kafka 用内部
+  listener `localhost:29092`；nacos / rocketmq-namesrv / broker / seata / nginx 采用 TCP 端口探活，
+  只说明端口已监听，不代表业务完全就绪，需要强就绪保证时结合日志与业务探活。
 - 所有服务统一 `json-file` 日志轮转：单文件 10m、最多 3 个，避免日志无限增长。
 
 ## 可观测与其它
 
-- Prometheus 默认只抓自身；抓取宿主机上的 Spring Boot 应用时使用 `host.docker.internal:8080`，
-  并确认应用开启 `management.endpoints.web.exposure.include=prometheus`。
+- Prometheus 固定 `v3.13.7`（LTS 线）；默认只抓自身，抓取宿主机上的 Spring Boot 应用时使用
+  `host.docker.internal:8080`，并确认应用开启
+  `management.endpoints.web.exposure.include=prometheus`。
 - 端口被占用时优先在 `.env` 覆盖对应 `*_PORT`（RocketMQ 10911 除外，见上）。
+- 全套 23 个服务 `mem_limit` 合计约 18.75g，远大于常见 Docker VM 内存预算（8 GiB VM 预算约
+  7.05g），不要试图一次全起；按 profile/服务分组启动。

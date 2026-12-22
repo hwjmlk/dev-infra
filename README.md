@@ -87,26 +87,45 @@ pyproject.toml      ruff / mypy 静态检查配置（测试用 stdlib unittest�
 - 启动前检查：缺密钥、弱密钥、端口被占（含项目内端口冲突）、内存超预算、`latest` 镜像违规、
   互斥组同时选中、compose 约定或元数据不一致。任一失败即拒绝并给出修复命令。
 - 内存预算 = Docker VM 内存 × 0.9，`mem_limit` 之和为保守上限估算；`--force` 只越过端口与内存检查。
+  全套 23 个服务 `mem_limit` 合计约 18.75g，常见 8 GiB VM 预算约 7.05g，**不能一次全起**，
+  按分组或服务按需启动。
 - `doctor` 在缺少或弱 `.env` 时仍输出完整报告；`versions/ps/urls/env` 不因 `.env` 缺失失败；
   `down/stop/clean` 在必填变量缺失时用占位环境完成 Compose 解析，仍可清理已有容器。
+- 占位环境仅用于拆除/只读/日志场景：`restart --recreate` 在缺必填密钥时拒绝并提示 `./dev init`；
+  `./dev compose` 不注入占位环境，缺密钥时由 Compose 自然报错，避免用假密码创建容器。
+- `BIND_ADDR`、`INFRA_HOST`、`ROCKETMQ_HOST` 在调用 `docker compose config` 前先做合法性校验；
+  `doctor` 配置读取失败时保留原始根因。
 
 ### 配置与生效方式
 
 - 敏感配置放在 `.env`（已 gitignore）；`.env.example` 只列 11 项必填密钥并提交。
 - `compose.yaml` 中标 `:?` 的变量为必填，缺失时 `docker compose config` 直接报错。
-- 数据面端口默认标准值；除 RocketMQ broker 主端口 10911 外均参数化为 `${VAR:-默认值}`，
+- 数据面端口默认标准值；除 RocketMQ broker 的 10911/10909/10912 外均参数化为 `${VAR:-默认值}`，
   冲突时在 `.env` 覆盖（如 `MYSQL_PORT=13306`）。
-- 所有端口默认只绑定 `127.0.0.1`（`BIND_ADDR`）。需要局域网访问时在 `.env` 设置
-  `BIND_ADDR=0.0.0.0` 与 `INFRA_HOST=<宿主机 LAN IP>`；`./dev urls` 与 Kafka/RocketMQ
-  广播地址都使用 `INFRA_HOST`（默认 `localhost`，RocketMQ 默认 `host.docker.internal`）。
-- 修改 `.env` 的端口/密码/`BIND_ADDR`/`INFRA_HOST` 或 `compose.yaml` 的镜像/环境后，需
-  `./dev up <服务>` 或 `./dev restart <服务> --recreate` 重建容器；仅 `./dev restart` 复用旧容器环境。
+- 所有端口默认只绑定 `127.0.0.1`（`BIND_ADDR` 只接受 IPv4，如 `127.0.0.1`、`0.0.0.0`；
+  写主机名或 `localhost` 会被 Compose 拒绝）。需要局域网访问时在 `.env` 设置
+  `BIND_ADDR=0.0.0.0` 与 `INFRA_HOST=<宿主机 LAN IP>`；`./dev urls` 与 Kafka 广播地址使用
+  `INFRA_HOST`（默认 `localhost`）。RocketMQ broker 广播地址独立由 `ROCKETMQ_HOST` 控制
+  （默认 `host.docker.internal` 供容器内 dashboard 访问）；宿主机客户端需在 `/etc/hosts`
+  添加 `127.0.0.1 host.docker.internal`，或设置 `ROCKETMQ_HOST=<LAN IP>` 并暴露端口。
+- 修改 `.env` 的端口/密码/`BIND_ADDR`/`INFRA_HOST`/`ROCKETMQ_HOST` 或 `compose.yaml` 的镜像/环境后，需
+  `./dev up <服务>` 或 `./dev restart <服务> --recreate` 重建容器（`--recreate` 会先做启动前检查）；
+  仅 `./dev restart` 复用旧容器环境。
   `config/nginx`、`config/prometheus`、`config/rocketmq` 为 bind mount，改完 `./dev restart <服务>` 生效。
 - 不要设置 `COMPOSE_PROJECT_NAME`：项目名由 `compose.yaml` 顶层 `name: dev-infra` 决定，
   不一致会让卷前缀悄悄改名。
 - 容器间用服务名互访（`mysql:3306`）；容器访问宿主机用 `host.docker.internal`。
 - 不设置 `restart` 策略：Docker 重启后不自动拉起，按需 `./dev up`。
 - RocketMQ 数据不持久化（broker 故意不挂 store 卷），`./dev down` 后数据丢失。
+
+### 版本策略
+
+固定到稳定分支的当前 patch（LTS / 长期维护线 / stable），不追大版本与刚发布的新分支：
+MySQL 8.4.13（8.4 LTS）、Redis 8.2.13、PostgreSQL 18.7、MongoDB 8.3.18、RabbitMQ 4.4.2-management、
+Kafka 4.3.2、Elasticsearch/Kibana 9.5.8、Seata 2.6.0.jdk21、Prometheus v3.13.7（LTS）、
+Grafana 13.4.0、RustFS 1.0.7、nginx 1.30.9（stable）、Portainer 2.45.6、Adminer 6.3.2、
+RedisInsight 3.12.0。所有镜像均钉到具体版本（`catalog.toml` 的 `allow_latest` 为空），
+`./dev versions` 可查看当前清单。
 
 ### compose 书写规约
 
@@ -125,3 +144,4 @@ Elasticsearch/Kibana 为本地开发关闭 security；Portainer 挂载 `docker.s
 ## 文档
 
 - `docs/pitfalls.md`：各中间件的实测踩坑、兼容性与配置细节。
+- `docs/review-2026-12-22.md`：深度审查报告、问题定位、稳定版本决策与真实 Docker 测试记录。
