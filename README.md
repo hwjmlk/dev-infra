@@ -35,7 +35,7 @@ config/             Nginx / Prometheus / RocketMQ 静态配置与模板
 docs/pitfalls.md    踩坑与兼容说明
 tests/              单元测试与隔离冒烟测试
 .env.example        必填密钥模板
-pyproject.toml      ruff / mypy 静态检查配置（测试用 stdlib unittest）
+pyproject.toml      ruff / mypy / basedpyright 静态检查配置（测试用 stdlib unittest）
 ```
 
 `./dev` 是 Docker Compose 的薄封装：起停、依赖顺序、健康等待、profile 激活交给

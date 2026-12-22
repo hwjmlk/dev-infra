@@ -6,14 +6,15 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal, overload
 
 # Compose 插值表达式语法在此定义（本模块是解析底层）；facts.py 引用它提取变量。
-VAR_EXPR = re.compile(
+VAR_EXPR = re.compile((
     r"\$\$"
-    r"|\$\{(?P<braced>[A-Za-z_]\w*)(?:(?P<colon>:?)(?P<op>[-?+])(?P<arg>[^}]*))?\}"
+    r"|\$\{(?P<braced>[A-Za-z_]\w*)"
+    r"(?:(?P<colon>:?)(?P<op>[-?+])(?P<arg>[^}]*))?\}"
     r"|\$(?P<bare>[A-Za-z_]\w*)"
-)
+))
 
 SENSITIVE_NAME = re.compile(r"(PASSWORD|PASSWD|TOKEN|SECRET|KEY)", re.I)
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -176,8 +177,24 @@ def _parse_value(raw_val: str, lines: list[str], index: int,
     return value, consumed
 
 
+@overload
 def parse_env_file(path: Path, *, process_values: dict[str, str] | None = None,
-                   return_issues: bool = False):
+                   return_issues: Literal[False] = False) -> dict[str, str]: ...
+
+
+@overload
+def parse_env_file(path: Path, *, process_values: dict[str, str] | None = None,
+                   return_issues: Literal[True]) -> tuple[dict[str, str], list[str]]: ...
+
+
+@overload
+def parse_env_file(path: Path, *, process_values: dict[str, str] | None = None,
+                   return_issues: bool) -> dict[str, str] | tuple[dict[str, str], list[str]]: ...
+
+
+def parse_env_file(path: Path, *, process_values: dict[str, str] | None = None,
+                   return_issues: bool = False
+                   ) -> dict[str, str] | tuple[dict[str, str], list[str]]:
     """按 Compose 风格的引号与插值规则解析 dotenv 文件。
 
     支持 ``export`` 前缀、注释、单/双引号、双引号内转义、多行引号值，

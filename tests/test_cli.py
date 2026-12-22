@@ -4,6 +4,7 @@ import contextlib
 import io
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 from devinfra import cli
@@ -25,7 +26,7 @@ class LightCommandTest(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 code = commands.run_exec(Path("/tmp"), "mysql", ["--", "false"])
         self.assertEqual(code, 42)
-        args = comp.call_args[0][1]
+        args = cast(list[str], comp.call_args[0][1])
         self.assertEqual(args[:2], ["exec", "-T"])
         self.assertIn("退出码为 42", err.getvalue())
 
@@ -77,14 +78,14 @@ class LoadContextRootCauseTest(unittest.TestCase):
                 mock.patch("devinfra.cli.cmd_mod.light_compose_env",
                            return_value=None):
             with self.assertRaises(DevError) as ctx:
-                cli._load_context(Path("/tmp"), Env({}, {}))
+                cli._load_context(Path("/tmp"), Env({}, {}))  # pyright: ignore[reportPrivateUsage]
         self.assertIn("no image specified", str(ctx.exception))
 
     def test_host_env_error_reported_before_compose(self) -> None:
         with mock.patch("devinfra.cli.load_catalog", return_value=None), \
                 mock.patch("devinfra.cli.load_facts") as load:
             with self.assertRaises(DevError) as ctx:
-                cli._load_context(Path("/tmp"),
+                cli._load_context(Path("/tmp"),  # pyright: ignore[reportPrivateUsage]
                                   Env({"BIND_ADDR": "localhost"}, {}))
         load.assert_not_called()
         self.assertIn("BIND_ADDR", str(ctx.exception))
@@ -93,19 +94,19 @@ class LoadContextRootCauseTest(unittest.TestCase):
         out = io.StringIO()
         with mock.patch("devinfra.cli.check_runtime", return_value=[]), \
                 contextlib.redirect_stdout(out):
-            code = cli._doctor_without_facts(
+            code = cli._doctor_without_facts(  # pyright: ignore[reportPrivateUsage]
                 Path("/tmp"), False, cause="invalid IP address: localhost")
         self.assertEqual(code, 1)
         self.assertIn("invalid IP address: localhost", out.getvalue())
 
     def test_compose_passthrough_does_not_inject_placeholder_env(self) -> None:
-        args = mock.Mock(args=["--", "up", "mysql"])
-        with mock.patch("devinfra.cli.compose") as comp:
-            comp.return_value.returncode = 0
-            code = cli._cmd_compose(Path("/tmp"), args)
+        args = cli.ParsedArgs(args=["--", "up", "mysql"])
+        with mock.patch("devinfra.cli.compose",
+                        return_value=mock.Mock(returncode=0)) as comp:
+            code = cli._cmd_compose(Path("/tmp"), args)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(code, 0)
-        self.assertIsNone(comp.call_args.kwargs["env"])
-        self.assertEqual(comp.call_args[0][1], ["up", "mysql"])
+        self.assertIsNone(cast(object, comp.call_args.kwargs["env"]))
+        self.assertEqual(cast(list[str], comp.call_args[0][1]), ["up", "mysql"])
 
 
 if __name__ == "__main__":

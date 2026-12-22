@@ -8,8 +8,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 
 from devinfra.envfile import parse_env_file
+from devinfra.facts import JsonObject
 
 REPO = Path(__file__).resolve().parent.parent
 FILES = ["compose.yaml", "catalog.toml", ".env.example", "README.md",
@@ -34,6 +36,11 @@ def _daemon_ok() -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0 and proc.stdout.strip().isdigit()
+
+
+def _obj(value: object) -> JsonObject:
+    assert isinstance(value, dict)
+    return cast(JsonObject, value)
 
 
 def _copy_repo() -> Path:
@@ -147,26 +154,29 @@ class CliIntegrationTest(unittest.TestCase):
                 ["docker", "compose", "--profile", "*", "config", "--format", "json"],
                 cwd=str(root), text=True, capture_output=True, timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            cfg = json.loads(proc.stdout)
-            services = cfg["services"]
-            mongo_express = services["mongo-express"]
+            cfg = cast(JsonObject, cast(object, json.loads(proc.stdout)))
+            services = _obj(cfg["services"])
+            mongo_express = _obj(services["mongo-express"])
             self.assertIn("/status", " ".join(
-                mongo_express["healthcheck"]["test"]))
-            kafka = services["kafka"]
+                cast(list[str], _obj(mongo_express["healthcheck"])["test"])))
+            kafka = _obj(services["kafka"])
             self.assertIn("localhost:29092", " ".join(
-                kafka["healthcheck"]["test"]))
-            self.assertEqual(kafka["environment"].get("CLUSTER_ID"),
+                cast(list[str], _obj(kafka["healthcheck"])["test"])))
+            kafka_env = _obj(kafka["environment"])
+            self.assertEqual(kafka_env.get("CLUSTER_ID"),
                              "5L6g3nShT-eMCtK--X86sw")
-            self.assertNotIn("KAFKA_CLUSTER_ID", kafka["environment"])
-            rocketmq = services["rocketmq-broker"]
-            self.assertEqual(rocketmq["environment"].get("ROCKETMQ_HOST"),
+            self.assertNotIn("KAFKA_CLUSTER_ID", kafka_env)
+            rocketmq = _obj(services["rocketmq-broker"])
+            rocketmq_env = _obj(rocketmq["environment"])
+            self.assertEqual(rocketmq_env.get("ROCKETMQ_HOST"),
                              "host.docker.internal")
-            rustfs_env = services["rustfs"]["environment"]
+            rustfs_env = _obj(_obj(services["rustfs"])["environment"])
             self.assertIn("RUSTFS_ACCESS_KEY", rustfs_env)
             self.assertIn("RUSTFS_SECRET_KEY", rustfs_env)
             for name, svc in services.items():
-                self.assertNotIn(":latest", svc["image"], name)
-                self.assertTrue(svc["image"].rsplit(":", 1)[-1], name)
+                image = cast(str, _obj(svc)["image"])
+                self.assertNotIn(":latest", image, name)
+                self.assertTrue(image.rsplit(":", 1)[-1], name)
         finally:
             shutil.rmtree(root)
 

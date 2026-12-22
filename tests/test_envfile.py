@@ -15,7 +15,7 @@ class EnvFileTest(unittest.TestCase):
         return path
 
     def test_quotes_escapes_comments_and_multiline(self) -> None:
-        path = self._write(
+        path = self._write((
             'A="a\\"b"\n'
             'B="c\\\\d"\n'
             'C="e\\$F"\n'
@@ -30,7 +30,7 @@ class EnvFileTest(unittest.TestCase):
             "L='${A}'\n"
             "M=$A\n"
             "N=  spaced  \n"
-        )
+        ))
         values, issues = parse_env_file(path, return_issues=True,
                                         process_values={})
         self.assertEqual(issues, [])
@@ -64,11 +64,11 @@ class EnvFileTest(unittest.TestCase):
         self.assertEqual(len(issues), 2)
 
     def test_default_and_required_expansion(self) -> None:
-        path = self._write(
+        path = self._write((
             "A=${MISSING:-fallback}\n"
             "B=${A:+alt}\n"
             "C=${MISSING?boom}\n"
-        )
+        ))
         values, issues = parse_env_file(path, return_issues=True,
                                         process_values={})
         self.assertEqual(values["A"], "fallback")

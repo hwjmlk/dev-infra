@@ -13,8 +13,9 @@ import argparse
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar, cast
 
 from .catalog import Catalog, load_catalog
 from .checks import CheckResult, check_runtime, host_env_errors
@@ -49,8 +50,8 @@ def _load_context(root: Path, env: Env) -> tuple[Facts, Catalog]:
         if compose_env is None:
             # 密钥齐全说明失败根因不是缺密钥，带上原始 stderr 细节。
             raise DevError(
-                f"compose 配置不可读且 .env 必填密钥齐全，"
-                f"请检查 compose.yaml / catalog.toml\n根因：{exc}") from None
+                (f"compose 配置不可读且 .env 必填密钥齐全，"
+                 f"请检查 compose.yaml / catalog.toml\n根因：{exc}")) from None
         facts = load_facts(root, extra_env=compose_env)
     return facts, catalog
 
@@ -59,8 +60,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dev",
         description="dev-infra —— 通用 Java 开发中间件栈（Compose 薄封装）",
-        epilog="运行时事实源是 compose.yaml；展示元数据在 catalog.toml；"
-               "长文踩坑见 docs/pitfalls.md。")
+        epilog=("运行时事实源是 compose.yaml；展示元数据在 catalog.toml；"
+                "长文踩坑见 docs/pitfalls.md。"))
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     p = sub.add_parser("init", help="生成 .env（随机密钥，权限 0600）")
@@ -129,7 +130,83 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _doctor_without_facts(root: Path, json_output: bool,
+@dataclass
+class ParsedArgs:
+    """argparse.Namespace 的类型化快照（避免把 Any 扩散到处理器）。"""
+    command: str | None = None
+    topic: str | None = None
+    force: bool = False
+    rotate_secrets: bool = False
+    dry_run: bool = False
+    wait_timeout: int = 300
+    targets: list[str] = field(default_factory=list)
+    services: list[str] = field(default_factory=list)
+    recreate: bool = False
+    all: bool = False
+    json: bool = False
+    service: str = ""
+    follow: bool = False
+    tail: int | None = None
+    yes: bool = False
+    cmd: list[str] = field(default_factory=list)
+    args: list[str] = field(default_factory=list)
+
+
+def _ns_bool(ns: dict[str, object], key: str) -> bool:
+    return ns.get(key) is True
+
+
+def _ns_str(ns: dict[str, object], key: str, default: str = "") -> str:
+    value = ns.get(key)
+    return value if isinstance(value, str) else default
+
+
+def _ns_opt_str(ns: dict[str, object], key: str) -> str | None:
+    value = ns.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _ns_opt_int(ns: dict[str, object], key: str) -> int | None:
+    value = ns.get(key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _ns_str_list(ns: dict[str, object], key: str) -> list[str]:
+    value = ns.get(key)
+    if not isinstance(value, list):
+        return []
+    return [item if isinstance(item, str) else str(item)
+            for item in cast(list[object], value)]
+
+
+def parse_args(argv: list[str] | None = None) -> ParsedArgs:
+    namespace = build_parser().parse_args(argv)
+    ns = cast(dict[str, object], vars(namespace))
+    wait_timeout = _ns_opt_int(ns, "wait_timeout")
+    return ParsedArgs(
+        command=_ns_opt_str(ns, "command"),
+        topic=_ns_opt_str(ns, "topic"),
+        force=_ns_bool(ns, "force"),
+        rotate_secrets=_ns_bool(ns, "rotate_secrets"),
+        dry_run=_ns_bool(ns, "dry_run"),
+        wait_timeout=300 if wait_timeout is None else wait_timeout,
+        targets=_ns_str_list(ns, "targets"),
+        services=_ns_str_list(ns, "services"),
+        recreate=_ns_bool(ns, "recreate"),
+        all=_ns_bool(ns, "all"),
+        json=_ns_bool(ns, "json"),
+        service=_ns_str(ns, "service"),
+        follow=_ns_bool(ns, "follow"),
+        tail=_ns_opt_int(ns, "tail"),
+        yes=_ns_bool(ns, "yes"),
+        cmd=_ns_str_list(ns, "cmd"),
+        args=_ns_str_list(ns, "args"),
+    )
+
+
+def _doctor_without_facts(_root: Path, json_output: bool,
                           cause: str = "") -> int:
     results = check_runtime()
     if cause:
@@ -138,8 +215,8 @@ def _doctor_without_facts(root: Path, json_output: bool,
         message = "无法读取 compose 配置（Docker CLI 不可用或 compose.yaml/catalog 有误）"
     results.append(CheckResult(
         "compose 配置", "FAIL", message,
-        "确认 docker 命令可用且 compose.yaml、catalog.toml 合法；"
-        "检查 .env 中的 BIND_ADDR / INFRA_HOST / ROCKETMQ_HOST"))
+        ("确认 docker 命令可用且 compose.yaml、catalog.toml 合法；"
+         "检查 .env 中的 BIND_ADDR / INFRA_HOST / ROCKETMQ_HOST")))
     if json_output:
         cmd_mod.print_json([
             {"name": r.name, "status": r.status, "message": r.message,
@@ -150,18 +227,18 @@ def _doctor_without_facts(root: Path, json_output: bool,
 
 # ---- 轻命令：只需要 root 与 args，不加载 .env / facts ----
 
-def _cmd_help(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+def _cmd_help(parser: argparse.ArgumentParser, args: ParsedArgs) -> int:
     if not args.topic:
         parser.print_help()
         return 0
     try:
-        parser.parse_args([args.topic, "--help"])
+        _ = parser.parse_args([args.topic, "--help"])
     except SystemExit as exc:
         return int(exc.code or 0)
     return 0
 
 
-def _cmd_compose(root: Path, args: argparse.Namespace) -> int:
+def _cmd_compose(root: Path, args: ParsedArgs) -> int:
     passthrough = cmd_mod.strip_leading_dash(args.args)
     if not passthrough:
         raise DevError("用法：./dev compose -- <docker compose 参数...>")
@@ -177,7 +254,7 @@ def _cmd_compose(root: Path, args: argparse.Namespace) -> int:
 class FactsCtx:
     """facts 类命令的共享上下文（在 main 中一次装配）。"""
     root: Path
-    args: argparse.Namespace
+    args: ParsedArgs
     env: Env
     json_output: bool
     facts: Facts
@@ -185,13 +262,22 @@ class FactsCtx:
     compose_env: dict[str, str] | None = None  # 仅 teardown/restart/pull 用
 
 
-def _facts_handler(needs_compose_env: bool = False):
+_FactsFn = TypeVar("_FactsFn", bound=Callable[[FactsCtx], int])
+
+
+def _facts_handler(needs_compose_env: bool = False
+                   ) -> Callable[[_FactsFn], _FactsFn]:
     """注册 facts 命令处理器：声明是否需要占位 compose_env。"""
 
-    def wrap(fn):
-        fn._needs_compose_env = needs_compose_env
+    def wrap(fn: _FactsFn) -> _FactsFn:
+        setattr(fn, "_needs_compose_env", needs_compose_env)
         return fn
     return wrap
+
+
+def _handler_needs_compose_env(handler: Callable[[FactsCtx], int]) -> bool:
+    value = cast(object, getattr(handler, "_needs_compose_env", False))
+    return value is True
 
 
 @_facts_handler()
@@ -278,7 +364,7 @@ FACTS_HANDLERS: dict[str, Callable[[FactsCtx], int]] = {
 }
 
 
-def _run_facts_command(root: Path, cmd: str, args: argparse.Namespace,
+def _run_facts_command(root: Path, cmd: str, args: ParsedArgs,
                        env: Env, json_output: bool) -> int:
     handler = FACTS_HANDLERS[cmd]
     try:
@@ -288,7 +374,7 @@ def _run_facts_command(root: Path, cmd: str, args: argparse.Namespace,
             return _doctor_without_facts(root, json_output, cause=str(exc))
         raise DevError(str(exc)) from None
     compose_env = (cmd_mod.light_compose_env(root, facts.required)
-                   if getattr(handler, "_needs_compose_env", False) else None)
+                   if _handler_needs_compose_env(handler) else None)
     return handler(FactsCtx(root=root, args=args, env=env,
                             json_output=json_output, facts=facts,
                             catalog=catalog, compose_env=compose_env))
@@ -296,13 +382,13 @@ def _run_facts_command(root: Path, cmd: str, args: argparse.Namespace,
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parse_args(argv)
     if not args.command:
         parser.print_help()
         return 0
     root = resolve_root()
     cmd = args.command
-    handlers: dict[str, Callable[[Path, argparse.Namespace], int]] = {
+    handlers: dict[str, Callable[[Path, ParsedArgs], int]] = {
         "init": lambda r, a: cmd_mod.do_init(
             r, force=a.force, rotate_secrets=a.rotate_secrets),
         "exec": lambda r, a: cmd_mod.run_exec(r, a.service, a.cmd),
@@ -319,8 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.print_help()
             return 0
         env = Env.load(root)
-        json_output = bool(getattr(args, "json", False))
-        return _run_facts_command(root, cmd, args, env, json_output)
+        return _run_facts_command(root, cmd, args, env, args.json)
     except DevError as exc:
         print(f"❌ {exc}", file=sys.stderr)
         return 1

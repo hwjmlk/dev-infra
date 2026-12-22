@@ -7,10 +7,17 @@ import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TypeAlias, cast
 
 from .envfile import VAR_EXPR
 from .errors import DevError
+
+# `docker compose config --format json` 与测试构造的原始配置均为此 JSON 形状。
+JsonValue: TypeAlias = (
+    str | int | float | bool | None
+    | list["JsonValue"] | dict[str, "JsonValue"]
+)
+JsonObject: TypeAlias = dict[str, JsonValue]
 
 MIN_PYTHON = (3, 11)
 MIN_COMPOSE = (2, 20)
@@ -83,8 +90,8 @@ class Facts:
                 names = self.groups[target]
             else:
                 raise DevError(
-                    f"未知目标 {target!r}；可用服务：{', '.join(sorted(self.services))}；"
-                    f"分组：{', '.join(sorted(self.groups))}")
+                    (f"未知目标 {target!r}；可用服务：{', '.join(sorted(self.services))}；"
+                     f"分组：{', '.join(sorted(self.groups))}"))
             for name in names:
                 if name not in result:
                     result.append(name)
@@ -148,23 +155,26 @@ def parse_vars(text: str) -> list[VarRef]:
     return refs
 
 
-def _iter_strings(node: Any) -> list[str]:
+def _iter_strings(node: object) -> list[str]:
     out: list[str] = []
-    stack = [node]
+    stack: list[object] = [node]
     while stack:
         cur = stack.pop()
         if isinstance(cur, str):
             out.append(cur)
         elif isinstance(cur, dict):
-            stack.extend(cur.values())
+            stack.extend(cast(dict[str, object], cur).values())
         elif isinstance(cur, list):
-            stack.extend(cur)
+            stack.extend(cast(list[object], cur))
     return out
 
 
-def collect_variables(raw: dict[str, Any]) -> dict[str, VarRef]:
+def collect_variables(raw: JsonObject) -> dict[str, VarRef]:
     variables: dict[str, VarRef] = {}
-    for rawsvc in (raw.get("services") or {}).values():
+    services = raw.get("services")
+    if not isinstance(services, dict):
+        return variables
+    for rawsvc in cast(dict[str, JsonValue], services).values():
         for leaf in _iter_strings(rawsvc or {}):
             for ref in parse_vars(leaf):
                 cur = variables.get(ref.name)
@@ -232,26 +242,35 @@ def _parse_raw_port(text: str) -> tuple[int, str, int]:
     return container, var_name, var_default
 
 
-def _resolve_service_ports(rawsvc: dict[str, Any],
-                           svc: dict[str, Any]) -> tuple[tuple[Port, ...],
-                                                         dict[str, int]]:
+def _resolve_service_ports(rawsvc: JsonObject,
+                           svc: JsonObject) -> tuple[tuple[Port, ...],
+                                                     dict[str, int]]:
     """合并原始与插值后的端口列表，返回 (Port 元组, {端口变量: 默认端口})。
 
     容器端口与宿主机变量来自原始条目；宿主机实际端口取插值结果。
     """
-    interp_by_target: dict[int, dict[str, Any]] = {}
-    for entry in svc.get("ports") or []:
-        if isinstance(entry, dict) and entry.get("target") is not None:
-            interp_by_target[int(entry["target"])] = entry
+    interp_by_target: dict[int, JsonObject] = {}
+    interp_ports = svc.get("ports")
+    if isinstance(interp_ports, list):
+        for entry in cast(list[object], interp_ports):
+            if isinstance(entry, dict):
+                entry_obj = cast(JsonObject, entry)
+                target = entry_obj.get("target")
+                if target is not None:
+                    interp_by_target[int(str(target))] = entry_obj
     ports: list[Port] = []
     port_vars: dict[str, int] = {}
-    for entry in rawsvc.get("ports") or []:
+    raw_ports = rawsvc.get("ports")
+    if not isinstance(raw_ports, list):
+        return tuple(ports), port_vars
+    for entry in cast(list[object], raw_ports):
         if isinstance(entry, dict):
-            published = str(entry.get("published") or "")
-            target = int(entry.get("target") or 0)
+            entry_obj = cast(JsonObject, entry)
+            published = str(entry_obj.get("published") or "")
+            target = int(str(entry_obj.get("target") or 0))
             container, var, var_default = _parse_raw_port(f"{published}:{target}")
         else:
-            container, var, var_default = _parse_raw_port(entry)
+            container, var, var_default = _parse_raw_port(str(entry))
         if not container:
             continue
         resolved = interp_by_target.get(container)
@@ -267,27 +286,37 @@ def _resolve_service_ports(rawsvc: dict[str, Any],
     return tuple(ports), port_vars
 
 
-def _parse_memory(svc: dict[str, Any]) -> int:
+def _parse_memory(svc: JsonObject) -> int:
     try:
         return int(str(svc.get("mem_limit")))
     except (TypeError, ValueError):
         return 0
 
 
-def _parse_depends(svc: dict[str, Any]) -> tuple[str, ...]:
+def _parse_depends(svc: JsonObject) -> tuple[str, ...]:
     depends_raw = svc.get("depends_on") or {}
     if isinstance(depends_raw, dict):
-        return tuple(sorted(
-            dep for dep, cfg in depends_raw.items()
-            if (cfg or {}).get("required", True)))
-    return tuple(sorted(str(d) for d in depends_raw))
+        deps: list[str] = []
+        for dep, cfg in cast(dict[str, JsonValue], depends_raw).items():
+            required = True
+            if isinstance(cfg, dict):
+                required = bool(cast(JsonObject, cfg).get("required", True))
+            if required:
+                deps.append(dep)
+        return tuple(sorted(deps))
+    if isinstance(depends_raw, list):
+        return tuple(sorted(str(d) for d in cast(list[object], depends_raw)))
+    return ()
 
 
-def _build_service(name: str, rawsvc: dict[str, Any],
-                   svc: dict[str, Any]) -> tuple[Service, dict[str, int]]:
+def _build_service(name: str, rawsvc: JsonObject,
+                   svc: JsonObject) -> tuple[Service, dict[str, int]]:
     """从原始/插值后的服务配置构建 Service（及端口变量映射）。"""
     ports, port_vars = _resolve_service_ports(rawsvc, svc)
     mem = _parse_memory(svc)
+    profiles_raw = svc.get("profiles")
+    profiles = (tuple(str(p) for p in cast(list[object], profiles_raw))
+                if isinstance(profiles_raw, list) else ())
     service = Service(
         name=name,
         image=str(svc.get("image") or ""),
@@ -295,24 +324,35 @@ def _build_service(name: str, rawsvc: dict[str, Any],
         memory_label=format_memory(mem) if mem else "—",
         ports=ports,
         depends=_parse_depends(svc),
-        profiles=tuple(str(p) for p in (svc.get("profiles") or [])),
+        profiles=profiles,
         has_healthcheck="healthcheck" in svc,
         has_logging="logging" in svc,
     )
     return service, port_vars
 
 
-def build_facts(interpolated: dict[str, Any], raw: dict[str, Any]) -> Facts:
+def _services_map(config: JsonObject) -> dict[str, JsonValue]:
+    services = config.get("services")
+    if not isinstance(services, dict):
+        return {}
+    return cast(dict[str, JsonValue], services)
+
+
+def build_facts(interpolated: JsonObject, raw: JsonObject) -> Facts:
     project = str(interpolated.get("name") or "")
-    interp_services = interpolated.get("services") or {}
-    raw_services = raw.get("services") or {}
+    interp_services = _services_map(interpolated)
+    raw_services = _services_map(raw)
     services: dict[str, Service] = {}
     variables = collect_variables(raw)
     port_vars: dict[str, int] = {}
 
     for name in sorted(raw_services):
+        raw_svc = raw_services[name]
+        interp_svc = interp_services.get(name)
         service, svc_port_vars = _build_service(
-            name, raw_services[name] or {}, interp_services.get(name) or {})
+            name,
+            cast(JsonObject, raw_svc) if isinstance(raw_svc, dict) else {},
+            cast(JsonObject, interp_svc) if isinstance(interp_svc, dict) else {})
         services[name] = service
         port_vars.update(svc_port_vars)
 
@@ -332,7 +372,7 @@ def build_facts(interpolated: dict[str, Any], raw: dict[str, Any]) -> Facts:
 
 def compose_config(root: Path, no_interpolate: bool = False,
                    extra_env: dict[str, str] | None = None,
-                   timeout: float = 30) -> dict[str, Any]:
+                   timeout: float = 30) -> JsonObject:
     root = Path(root).expanduser().resolve()
     compose_file = root / "compose.yaml"
     if not compose_file.is_file():
@@ -356,9 +396,12 @@ def compose_config(root: Path, no_interpolate: bool = False,
         detail = (proc.stderr or proc.stdout or "").strip()
         raise DevError(f"docker compose config 失败：\n{detail}")
     try:
-        return json.loads(proc.stdout)
+        parsed = cast(object, json.loads(proc.stdout))
     except json.JSONDecodeError as exc:
         raise DevError(f"docker compose config 输出无法解析：{exc}") from None
+    if not isinstance(parsed, dict):
+        raise DevError("docker compose config 输出不是 JSON 对象")
+    return cast(JsonObject, parsed)
 
 
 def load_facts(root: Path, extra_env: dict[str, str] | None = None) -> Facts:

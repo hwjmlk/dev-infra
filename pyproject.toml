@@ -19,3 +19,12 @@ files = ["devinfra"]
 check_untyped_defs = true
 ignore_missing_imports = true
 warn_unused_ignores = true
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+include = ["devinfra", "tests"]
+exclude = ["**/__pycache__", ".venv", ".mypy_cache", ".ruff_cache", ".ropeproject"]
+typeCheckingMode = "recommended"
+# argparse 注册、subprocess/compose 副作用调用等无需接收返回值；
+# 该规则噪音大且不指向真实缺陷，关闭。
+reportUnusedCallResult = false

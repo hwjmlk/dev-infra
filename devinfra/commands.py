@@ -12,7 +12,6 @@ import tempfile
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from .catalog import Catalog
 from .checks import (
@@ -49,7 +48,7 @@ from .errors import DevError
 from .facts import Facts, format_memory, load_required
 
 
-def print_json(data: Any) -> None:
+def print_json(data: object) -> None:
     """统一的 JSON 输出口径：中文原样、两格缩进。"""
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -158,14 +157,14 @@ def do_up(root: Path, facts: Facts, env: Env, catalog: Catalog,
                 capture=False, check=True)
     except DevError as exc:
         raise DevError(
-            f"启动失败：{exc}\n"
-            "现场可能残留部分容器，排查步骤：\n"
-            "  ./dev ps\n"
-            "  ./dev logs <服务名>\n"
-            f"  ./dev down {' '.join(selected)}\n"
-            "  ./dev doctor") from None
-    print(f"已启动 {len(selected)} 个服务（内存合计 {format_memory(mem)}）："
-          f"{', '.join(selected)}")
+            (f"启动失败：{exc}\n"
+             "现场可能残留部分容器，排查步骤：\n"
+             "  ./dev ps\n"
+             "  ./dev logs <服务名>\n"
+             f"  ./dev down {' '.join(selected)}\n"
+             "  ./dev doctor")) from None
+    print((f"已启动 {len(selected)} 个服务（内存合计 {format_memory(mem)}）："
+           f"{', '.join(selected)}"))
     for line in endpoint_lines(facts, catalog, selected, infra_host(env)):
         print(line)
 
@@ -209,9 +208,9 @@ def _teardown(root: Path, facts: Facts, catalog: Catalog,
     dependents = facts.reverse_dependents(
         selected, running_services(facts.project, strict=False))
     if dependents and not force:
-        raise DevError("以下运行中服务依赖将被" + mode.verb + "的服务："
-                       + ", ".join(dependents)
-                       + "\n先停止它们，或加 --force 强制" + mode.verb)
+        raise DevError(("以下运行中服务依赖将被" + mode.verb + "的服务："
+                        + ", ".join(dependents)
+                        + "\n先停止它们，或加 --force 强制" + mode.verb))
     compose(root, [*mode.per_service_action, *selected], profiles=["*"],
             capture=False, check=True, env=compose_env)
     print(mode.targeted_msg.format(n=len(selected),
@@ -242,8 +241,8 @@ def do_restart(root: Path, facts: Facts, services: list[str],
     if recreate:
         if compose_env is not None:
             raise DevError(
-                "缺少 .env 必填密钥，拒绝使用占位值重建容器；"
-                "先运行 ./dev init 补齐密钥")
+                ("缺少 .env 必填密钥，拒绝使用占位值重建容器；"
+                 "先运行 ./dev init 补齐密钥"))
         if env is not None and catalog is not None:
             selected = facts.closure(services)
             errors = preflight_up(root, facts, env, catalog, selected,
@@ -295,7 +294,7 @@ def print_ps(facts: Facts, catalog: Catalog, env: Env,
              json_output: bool = False) -> int:
     containers = {c.service: c for c in project_containers(facts.project, strict=True)}
     host = infra_host(env)
-    rows: list[dict[str, Any]] = []
+    rows: list[dict[str, str]] = []
     for name in sorted(facts.services):
         svc = facts.services[name]
         container = containers.get(name)
@@ -318,12 +317,12 @@ def print_ps(facts: Facts, catalog: Catalog, env: Env,
     if json_output:
         print_json(rows)
         return 0
-    print(f"  {pad('SERVICE', 18)} {pad('GROUP', 8)} {pad('STATE', 9)} "
-          f"{pad('HEALTH', 10)} {pad('MEM', 5)} 端点")
+    print((f"  {pad('SERVICE', 18)} {pad('GROUP', 8)} {pad('STATE', 9)} "
+           f"{pad('HEALTH', 10)} {pad('MEM', 5)} 端点"))
     for row in rows:
-        print(f"  {pad(row['service'], 18)} {pad(row['group'], 8)} "
-              f"{pad(row['state'], 9)} {pad(row['health'], 10)} "
-              f"{pad(row['memory'], 5)} {row['endpoint']}")
+        print((f"  {pad(row['service'], 18)} {pad(row['group'], 8)} "
+               f"{pad(row['state'], 9)} {pad(row['health'], 10)} "
+               f"{pad(row['memory'], 5)} {row['endpoint']}"))
     return 0
 
 
@@ -338,8 +337,8 @@ def print_versions(facts: Facts, json_output: bool = False) -> int:
         return 0
     print(f"  {pad('SERVICE', 18)} {pad('IMAGE', 62)} {pad('MEM', 5)} GROUP")
     for name, svc in sorted(facts.services.items()):
-        print(f"  {pad(name, 18)} {pad(svc.image, 62)} "
-              f"{pad(svc.memory_label, 5)} {svc.group}")
+        print((f"  {pad(name, 18)} {pad(svc.image, 62)} "
+               f"{pad(svc.memory_label, 5)} {svc.group}"))
     return 0
 
 
@@ -365,11 +364,11 @@ def print_env(facts: Facts, env: Env, json_output: bool = False) -> int:
     if json_output:
         print_json(rows)
         return 0
-    print(f"  {pad('变量', 30)} {pad('类型', 10)} {pad('默认', 26)} "
-          f"{pad('当前', 26)} 来源")
+    print((f"  {pad('变量', 30)} {pad('类型', 10)} {pad('默认', 26)} "
+           f"{pad('当前', 26)} 来源"))
     for row in rows:
-        print(f"  {pad(row['name'], 30)} {pad(row['type'], 10)} "
-              f"{pad(row['default'], 26)} {pad(row['current'], 26)} {row['source']}")
+        print((f"  {pad(row['name'], 30)} {pad(row['type'], 10)} "
+               f"{pad(row['default'], 26)} {pad(row['current'], 26)} {row['source']}"))
     return 0
 
 # ==================== .env 生成（init） ====================
@@ -485,13 +484,13 @@ def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> in
     if rotate_secrets and not force:
         raise DevError("--rotate-secrets 需要与 --force 同时使用")
     if path.exists() and not force:
-        raise DevError(".env 已存在，拒绝覆盖（如需重建请加 --force，默认保留已有密钥；"
-                       "显式轮换请加 --force --rotate-secrets）")
+        raise DevError((".env 已存在，拒绝覆盖（如需重建请加 --force，默认保留已有密钥；"
+                        "显式轮换请加 --force --rotate-secrets）"))
     plan = _plan_init(path, required, rotate_secrets)
     content = _render_init_content(root, path, required, plan)
     _atomic_write(path, content)
 
-    details = []
+    details: list[str] = []
     if plan.kept:
         details.append(f"保留 {len(plan.kept)} 项已有密钥")
     if plan.generated:
@@ -500,14 +499,14 @@ def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> in
         details.append(f"轮换 {len(plan.rotated)} 项密钥")
     if plan.preserved_lines:
         details.append(f"保留 {len(plan.preserved_lines)} 项非密钥配置")
-    print(f"已生成 {path}（{len(required)} 项密钥，权限 0600"
-          + ("，" + "，".join(details) if details else "") + "）")
+    print((f"已生成 {path}（{len(required)} 项密钥，权限 0600"
+           + ("，" + "，".join(details) if details else "") + "）"))
     if plan.rotated:
-        print("⚠️  已轮换密钥：新密钥与已有数据卷中的密码不一致，"
-              "需删卷重建（./dev clean）或改回原密码")
+        print(("⚠️  已轮换密钥：新密钥与已有数据卷中的密码不一致，"
+               "需删卷重建（./dev clean）或改回原密码"))
     elif plan.kept:
-        print("提示：已有密钥保持不变；如需轮换请使用 --force --rotate-secrets"
-              "（轮换后需处理数据卷密码不一致）")
+        print(("提示：已有密钥保持不变；如需轮换请使用 --force --rotate-secrets"
+               "（轮换后需处理数据卷密码不一致）"))
     print("下一步：./dev up")
     return 0
 
@@ -550,8 +549,8 @@ def _exec_or_logs(root: Path, args: list[str], service: str,
     if success_hint is not None:
         print(f"提示：{service} {success_hint}", file=sys.stderr)
     else:
-        print(f"提示：{service} 可能未运行，或容器内命令退出码为 "
-              f"{proc.returncode}（先 ./dev ps 检查）", file=sys.stderr)
+        print((f"提示：{service} 可能未运行，或容器内命令退出码为 "
+               f"{proc.returncode}（先 ./dev ps 检查）"), file=sys.stderr)
     return proc.returncode
 
 # ==================== 轻量直通命令（exec / logs / clean，不加载 facts） ====================

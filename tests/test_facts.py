@@ -5,9 +5,10 @@ import unittest
 from devinfra.errors import DevError
 from devinfra.facts import (
     Facts,
+    JsonObject,
     Service,
-    _parse_raw_port,
-    _split_top_level,
+    _parse_raw_port,  # pyright: ignore[reportPrivateUsage]
+    _split_top_level,  # pyright: ignore[reportPrivateUsage]
     build_facts,
     collect_variables,
     format_memory,
@@ -36,10 +37,10 @@ class ParseVarsTest(unittest.TestCase):
         ])
 
     def test_collect_variables_skips_shell_vars(self) -> None:
-        raw = {"services": {"rocketmq-broker": {
+        raw: JsonObject = {"services": {"rocketmq-broker": {
             "command": ["bash", "-c",
-                        'for d in /x/*; do rmq_home="$$d"; break; done; '
-                        'host="$${INFRA_HOST:-host.docker.internal}"'],
+                        ('for d in /x/*; do rmq_home="$$d"; break; done; '
+                         'host="$${INFRA_HOST:-host.docker.internal}"')],
             "environment": {"INFRA_HOST": "${INFRA_HOST:-host.docker.internal}"},
         }}}
         variables = collect_variables(raw)
@@ -71,7 +72,10 @@ class PortParsingTest(unittest.TestCase):
 
 
 class BuildFactsTest(unittest.TestCase):
-    def setUp(self) -> None:
+    raw: JsonObject = {}
+    interpolated: JsonObject = {}
+
+    def setUp(self) -> None:  # pyright: ignore[reportImplicitOverride]
         self.raw = {"services": {
             "mysql": {
                 "image": "mysql:8.4",
@@ -133,11 +137,12 @@ class BuildFactsTest(unittest.TestCase):
         self.assertEqual(facts.services["web"].group, "web")
 
     def test_missing_mem_limit_and_healthcheck_flags(self) -> None:
-        interp = {"name": "x", "services": {"mysql": {
+        interp: JsonObject = {"name": "x", "services": {"mysql": {
             "image": "mysql:8.4",
             "ports": [{"target": 3306, "published": "3306"}],
         }}}
-        raw = {"services": {"mysql": {"image": "mysql:8.4", "ports": ["3306:3306"]}}}
+        raw: JsonObject = {
+            "services": {"mysql": {"image": "mysql:8.4", "ports": ["3306:3306"]}}}
         facts = build_facts(interp, raw)
         svc = facts.services["mysql"]
         self.assertEqual(svc.memory, 0)

@@ -9,7 +9,7 @@ from unittest import mock
 
 from devinfra.catalog import Catalog, ServiceMeta, UISpec
 from devinfra.checks import (
-    _weak_reason,
+    _weak_reason,  # pyright: ignore[reportPrivateUsage]
     catalog_issues,
     check_env_file,
     check_images,
@@ -72,7 +72,7 @@ def make_facts() -> Facts:
     )
 
 
-def make_catalog(allow_latest: frozenset[str] = frozenset()) -> Catalog:
+def make_catalog(allow_latest: frozenset[str] | None = None) -> Catalog:
     return Catalog(
         services={
             "mysql": ServiceMeta(uri="jdbc:mysql://",
@@ -83,14 +83,14 @@ def make_catalog(allow_latest: frozenset[str] = frozenset()) -> Catalog:
                                  ui=UISpec("NACOS_PORT", "/nacos")),
         },
         conflicts={"s3": ["minio", "rustfs"]},
-        allow_latest=allow_latest,
+        allow_latest=allow_latest if allow_latest is not None else frozenset(),
     )
 
 
 class SecretPolicyTest(unittest.TestCase):
     def test_weak_reason(self) -> None:
-        self.assertIn("长度", _weak_reason("abc12345", "X"))
-        self.assertIn("长度", _weak_reason("Abcdefgh", "X"))
+        self.assertIn("长度", _weak_reason("abc12345", "X") or "")
+        self.assertIn("长度", _weak_reason("Abcdefgh", "X") or "")
         self.assertIsNotNone(_weak_reason("change-me-mysql-root-password"))
         self.assertIsNotNone(_weak_reason("123456789012"))
         self.assertIsNotNone(_weak_reason("aaaaaaaaaaaa"))
@@ -101,10 +101,10 @@ class SecretPolicyTest(unittest.TestCase):
         import base64
         token = base64.b64encode(bytes(range(48))).decode()
         self.assertIsNone(_weak_reason(token, "NACOS_AUTH_TOKEN"))
-        self.assertIn("Base64", _weak_reason("not-base64!!", "NACOS_AUTH_TOKEN"))
+        self.assertIn("Base64", _weak_reason("not-base64!!", "NACOS_AUTH_TOKEN") or "")
         short = base64.b64encode(bytes(range(16))).decode()
-        self.assertIn("32 字节", _weak_reason(short, "NACOS_AUTH_TOKEN"))
-        self.assertIn("URL", _weak_reason("Abcd1234@efgh", "MONGO_ROOT_PASSWORD"))
+        self.assertIn("32 字节", _weak_reason(short, "NACOS_AUTH_TOKEN") or "")
+        self.assertIn("URL", _weak_reason("Abcd1234@efgh", "MONGO_ROOT_PASSWORD") or "")
         self.assertIsNone(_weak_reason("Abcd1234_efgh", "MONGO_ROOT_PASSWORD"))
 
     def test_host_validation(self) -> None:

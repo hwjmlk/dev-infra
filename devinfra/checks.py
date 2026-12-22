@@ -41,6 +41,7 @@ KNOWN_DEFAULTS = {
     "admin", "root", "guest", "changeme", "password", "123456",
 }
 _URL_SAFE_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
+_DIGITS_RE = re.compile(r"\d+")
 # RFC 主机名/IPv4 形态，validate_infra_host / validate_rocketmq_host 共用
 _HOSTNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
@@ -57,7 +58,7 @@ class CheckResult:
 def parse_version(text: str | None) -> tuple[int, ...]:
     if not text:
         return ()
-    return tuple(int(n) for n in re.findall(r"\d+", text)[:3])
+    return tuple(int(m.group(0)) for m in _DIGITS_RE.finditer(text))[:3]
 
 
 def compose_version_ok(version: str | None) -> bool:
@@ -131,7 +132,7 @@ def validate_host_value(name: str, value: str) -> str | None:
     if len(value) > 253 or not _HOSTNAME_RE.match(value):
         return f"{name} 必须是合法主机名或 IPv4（不能包含空白、/、|、&、: 等字符）"
     try:
-        ipaddress.IPv4Address(value)
+        _ = ipaddress.IPv4Address(value)
     except ValueError:
         # 主机名标签不能以 '-' 开头/结尾，且不允许 '..'。
         if ".." in value or any(label.startswith("-") or label.endswith("-")
@@ -155,7 +156,7 @@ def validate_bind_addr(value: str) -> str | None:
     if not value:
         return None
     try:
-        ipaddress.IPv4Address(value)
+        _ = ipaddress.IPv4Address(value)
     except ValueError:
         return "BIND_ADDR 必须是 IPv4 地址（如 127.0.0.1、0.0.0.0）"
     return None
@@ -273,7 +274,7 @@ def _check_compose_variable_hygiene(env: Env, facts: Facts,
                                    f"compose.yaml 未引用：{', '.join(unknown)}",
                                    "确认无用后可删除"))
 
-    project_name_sources = []
+    project_name_sources: list[str] = []
     if "COMPOSE_PROJECT_NAME" in env.file_values:
         project_name_sources.append(".env")
     if "COMPOSE_PROJECT_NAME" in env.process_values:
@@ -281,8 +282,8 @@ def _check_compose_variable_hygiene(env: Env, facts: Facts,
     if project_name_sources:
         results.append(CheckResult(
             "项目名覆盖", "WARN",
-            f"{'/'.join(project_name_sources)} 设置了 COMPOSE_PROJECT_NAME，"
-            "会覆盖 compose.yaml 的 name 并改变卷前缀",
+            (f"{'/'.join(project_name_sources)} 设置了 COMPOSE_PROJECT_NAME，"
+             "会覆盖 compose.yaml 的 name 并改变卷前缀"),
             "删除该变量，项目名由 compose.yaml 顶层 name 决定"))
 
     overridden = sorted(
@@ -293,8 +294,8 @@ def _check_compose_variable_hygiene(env: Env, facts: Facts,
     if overridden:
         results.append(CheckResult(
             "环境覆盖", "INFO",
-            f"{len(overridden)} 个变量由 .env 覆盖了 compose 默认值："
-            f"{', '.join(overridden)}"))
+            (f"{len(overridden)} 个变量由 .env 覆盖了 compose 默认值："
+             f"{', '.join(overridden)}")))
     return results
 
 
@@ -327,22 +328,22 @@ def _check_bind_and_host(env: Env) -> list[CheckResult]:
             not infra or _is_loopback_host(infra)):
         results.append(CheckResult(
             "局域网地址", "WARN",
-            f"BIND_ADDR={bind} 已暴露到非回环网卡，但 INFRA_HOST 仍为 "
-            f"{infra or '默认 localhost'}，Kafka/RocketMQ 广播地址仍是回环",
+            (f"BIND_ADDR={bind} 已暴露到非回环网卡，但 INFRA_HOST 仍为 "
+             f"{infra or '默认 localhost'}，Kafka/RocketMQ 广播地址仍是回环"),
             "局域网访问请同时设置 INFRA_HOST=<宿主机 LAN IP>"))
 
     rmq = env.get("ROCKETMQ_HOST") or ""
     rmq_err = validate_rocketmq_host(rmq)
     if rmq_err:
         results.append(CheckResult("ROCKETMQ_HOST", "FAIL", rmq_err,
-                                   "设为宿主机可解析的地址，或删除使用默认 "
-                                   "host.docker.internal"))
+                                   ("设为宿主机可解析的地址，或删除使用默认 "
+                                    "host.docker.internal")))
     elif rmq and _is_loopback_host(rmq):
         results.append(CheckResult(
             "ROCKETMQ_HOST", "WARN",
             f"ROCKETMQ_HOST={rmq}：容器内 rocketmq-dashboard 无法访问 broker",
-            "删除以使用默认 host.docker.internal，并在宿主机 /etc/hosts 添加 "
-            "127.0.0.1 host.docker.internal；或设为宿主机 LAN IP 且 BIND_ADDR=0.0.0.0"))
+            ("删除以使用默认 host.docker.internal，并在宿主机 /etc/hosts 添加 "
+             "127.0.0.1 host.docker.internal；或设为宿主机 LAN IP 且 BIND_ADDR=0.0.0.0")))
     return results
 
 
@@ -355,13 +356,13 @@ def check_rocketmq_host(env: Env, running: list[str] | None = None
         return []
     host = env.get("ROCKETMQ_HOST") or "host.docker.internal"
     try:
-        socket.getaddrinfo(host, None)
+        _ = socket.getaddrinfo(host, None)
     except OSError:
         return [CheckResult(
             "RocketMQ 地址", "WARN",
             f"宿主机无法解析 {host}，宿主机上的 Java 客户端连不上 broker",
-            "在宿主机 /etc/hosts 添加 127.0.0.1 host.docker.internal；"
-            "或设置 ROCKETMQ_HOST=<宿主机 LAN IP> 并 BIND_ADDR=0.0.0.0")]
+            ("在宿主机 /etc/hosts 添加 127.0.0.1 host.docker.internal；"
+             "或设置 ROCKETMQ_HOST=<宿主机 LAN IP> 并 BIND_ADDR=0.0.0.0"))]
     return [CheckResult("RocketMQ 地址", "PASS", f"宿主机可解析 {host}")]
 
 
@@ -556,8 +557,8 @@ def check_images(facts: Facts, catalog: Catalog,
         extra = f"（豁免：{', '.join(exempt)}）" if exempt else ""
         return [CheckResult("镜像版本", "FAIL",
                             f"禁止 latest / 无 tag：{', '.join(bad)}{extra}",
-                            "在 compose.yaml 中钉到具体版本，"
-                            "或在 catalog.toml 的 allow_latest 中登记")]
+                            ("在 compose.yaml 中钉到具体版本，"
+                             "或在 catalog.toml 的 allow_latest 中登记"))]
     return [CheckResult("镜像版本", "PASS",
                         f"无违规 latest（豁免：{', '.join(unpinned) or '无'}）")]
 
@@ -576,8 +577,8 @@ def check_memory(facts: Facts, selected: list[str] | None = None,
     detail = ", ".join(f"{s}={facts.services[s].memory_label}" for s in target) or "无"
     if used > budget:
         lines = [
-            f"内存预算超限：合计 {format_memory(used)} > 预算 {format_memory(budget)}"
-            f"（VM {format_memory(mem_total)} × {MEMORY_RATIO}）",
+            (f"内存预算超限：合计 {format_memory(used)} > 预算 {format_memory(budget)}"
+             f"（VM {format_memory(mem_total)} × {MEMORY_RATIO}）"),
             f"  当前运行：{', '.join(running) or '无'}",
             f"  本次选择：{', '.join(selected or []) or '无'}",
             f"  明细：{detail}",
@@ -586,8 +587,8 @@ def check_memory(facts: Facts, selected: list[str] | None = None,
         return [CheckResult("内存预算", "FAIL", "\n".join(lines),
                             "减少选择或先 ./dev down")]
     return [CheckResult("内存预算", "PASS",
-                        f"已用/计划 {format_memory(used)} ≤ 预算 {format_memory(budget)}"
-                        f"（{detail}）")]
+                        (f"已用/计划 {format_memory(used)} ≤ 预算 {format_memory(budget)}"
+                         f"（{detail}）"))]
 
 
 def _failures(results: list[CheckResult]) -> list[str]:

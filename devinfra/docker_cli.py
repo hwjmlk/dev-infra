@@ -29,7 +29,7 @@ class Container:
 
 def run_cmd(cmd: list[str], cwd: Path | None = None, capture: bool = True,
             check: bool = False, timeout: float | None = None,
-            env: dict[str, str] | None = None):
+            env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
         proc = subprocess.run(
             cmd,
@@ -64,7 +64,8 @@ def compose_base(root: Path, progress: bool = True) -> list[str]:
 
 def compose(root: Path, args: list[str], profiles: list[str] | None = None,
             capture: bool = False, check: bool = True, progress: bool = True,
-            env: dict[str, str] | None = None, timeout: float | None = None):
+            env: dict[str, str] | None = None,
+            timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     cmd = compose_base(root, progress=progress)
     for prof in profiles or []:
         cmd += ["--profile", prof]
@@ -162,8 +163,8 @@ def project_owned_ports(project: str) -> dict[int, str]:
     for container in project_containers(project, strict=False):
         if container.state != "running":
             continue
-        for host_port, _ in PORT_MAP_RE.findall(container.ports):
-            mapping.setdefault(int(host_port), container.service)
+        for match in PORT_MAP_RE.finditer(container.ports):
+            mapping.setdefault(int(match.group(1)), container.service)
     return mapping
 
 
@@ -179,7 +180,7 @@ def _parse_lsof(stdout: str) -> dict[int, tuple[str, str]]:
             addr = line[1:]
             match = re.search(r":(\d+)$", addr)
             if match and cmd:
-                listeners.setdefault(int(match.group(1)), (cmd, pid))
+                _ = listeners.setdefault(int(match.group(1)), (cmd, pid))
     return listeners
 
 
