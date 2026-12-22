@@ -8,12 +8,23 @@ import re
 import shlex
 import socket
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import DevError
 
 PORT_MAP_RE = re.compile(r":(\d+)->(\d+)/")
 DOCKER_PROXY_HINTS = ("docker", "vpnkit", "orbstack", "kiri", "qemu", "lima", "colima")
+
+
+@dataclass(frozen=True)
+class Container:
+    """docker ps 视角下本项目的一个容器（docker Go 模板字段快照）。"""
+    service: str
+    state: str
+    status: str
+    ports: str
+    name: str
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None, capture: bool = True,
@@ -106,7 +117,7 @@ def compose_version() -> str | None:
 
 
 @functools.lru_cache(maxsize=4)
-def _project_containers_cached(project: str) -> tuple[dict[str, str], ...]:
+def _project_containers_cached(project: str) -> tuple[Container, ...]:
     fmt = ('{{.Label "com.docker.compose.service"}}\t{{.State}}\t'
            '{{.Status}}\t{{.Ports}}\t{{.Names}}')
     try:
@@ -121,19 +132,20 @@ def _project_containers_cached(project: str) -> tuple[dict[str, str], ...]:
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise DevError("docker ps 失败：" + (detail or f"exit {proc.returncode}"))
-    result: list[dict[str, str]] = []
+    result: list[Container] = []
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) < 5:
             continue
-        result.append({"service": parts[0], "state": parts[1], "status": parts[2],
-                       "ports": parts[3], "name": parts[4]})
+        result.append(Container(service=parts[0], state=parts[1],
+                                status=parts[2], ports=parts[3],
+                                name=parts[4]))
     return tuple(result)
 
 
-def project_containers(project: str, strict: bool = True) -> list[dict[str, str]]:
+def project_containers(project: str, strict: bool = True) -> list[Container]:
     try:
-        return [dict(c) for c in _project_containers_cached(project)]
+        return list(_project_containers_cached(project))
     except DevError:
         if strict:
             raise
@@ -141,17 +153,17 @@ def project_containers(project: str, strict: bool = True) -> list[dict[str, str]
 
 
 def running_services(project: str, strict: bool = False) -> list[str]:
-    return sorted({c["service"] for c in project_containers(project, strict=strict)
-                   if c["state"] == "running" and c["service"]})
+    return sorted({c.service for c in project_containers(project, strict=strict)
+                   if c.state == "running" and c.service})
 
 
 def project_owned_ports(project: str) -> dict[int, str]:
     mapping: dict[int, str] = {}
     for container in project_containers(project, strict=False):
-        if container["state"] != "running":
+        if container.state != "running":
             continue
-        for host_port, _ in PORT_MAP_RE.findall(container["ports"]):
-            mapping.setdefault(int(host_port), container["service"])
+        for host_port, _ in PORT_MAP_RE.findall(container.ports):
+            mapping.setdefault(int(host_port), container.service)
     return mapping
 
 

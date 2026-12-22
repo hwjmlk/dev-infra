@@ -256,16 +256,16 @@ def print_urls(facts: Facts, catalog: Catalog, env: Env,
 
 def print_ps(facts: Facts, catalog: Catalog, env: Env,
              json_output: bool = False) -> int:
-    containers = {c["service"]: c for c in project_containers(facts.project, strict=True)}
+    containers = {c.service: c for c in project_containers(facts.project, strict=True)}
     host = infra_host(env)
     rows: list[dict[str, Any]] = []
     for name in sorted(facts.services):
         svc = facts.services[name]
         container = containers.get(name)
-        state = container["state"] if container else "未创建"
+        state = container.state if container else "未创建"
         health = "—"
         if container:
-            status = container["status"]
+            status = container.status
             if "(healthy)" in status:
                 health = "healthy"
             elif "(unhealthy)" in status:
