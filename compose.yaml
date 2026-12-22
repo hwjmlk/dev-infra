@@ -20,7 +20,6 @@ x-common-logging: &common-logging
 services:
   # ---------- 默认栈 core ----------
   mysql:
-    # 8.4 为 LTS 线，固定到当前 patch（不追 9.x）
     image: mysql:8.4.13
     logging: *common-logging
     ports:
@@ -46,7 +45,6 @@ services:
       start_period: 30s
 
   redis:
-    # 8.2 为长期维护分支，固定到当前 patch
     image: redis:8.2.13
     logging: *common-logging
     ports:
@@ -89,8 +87,7 @@ services:
       start_period: 30s
 
   mongodb:
-    # 8.3 为当前稳定线，固定到当前 patch（不追 9.x）；
-    # 与已有 8.3 数据卷（FCV 8.3）直接兼容，避免降级到 8.0 触发 FCV 不兼容
+    # 既有数据卷 FCV=8.3；降回 8.0 会因 FCV 不兼容拒绝启动
     image: mongo:8.3.18
     logging: *common-logging
     profiles: ["db"]
@@ -343,7 +340,6 @@ services:
 
   # ---------- search ----------
   elasticsearch:
-    # 9.2 已 EOL；选 9.5 稳定线当前 patch（不追刚发布的 9.6.0）
     image: docker.elastic.co/elasticsearch/elasticsearch:9.5.8
     logging: *common-logging
     profiles: ["search"]
@@ -388,7 +384,7 @@ services:
 
   # ---------- tx ----------
   seata:
-    # 默认 tag 内置 JDK 8；jdk21 变体为 Temurin 21 LTS，不追 jdk25
+    # 无变体的默认 tag 内置 JDK 8
     image: apache/seata-server:2.6.0.jdk21
     logging: *common-logging
     profiles: ["tx"]
@@ -408,7 +404,6 @@ services:
 
   # ---------- observe ----------
   prometheus:
-    # 3.13 为 LTS 分支（3.17 非 LTS 且 EOL 更早）；旧 TSDB 卷回退兼容已实测
     image: prom/prometheus:v3.13.7
     logging: *common-logging
     profiles: ["observe"]
@@ -475,8 +470,7 @@ services:
       start_period: 20s
 
   rustfs:
-    # 保持 1.0 稳定线当前 patch（不追 1.1.0）；tag 不带 v 前缀；
-    # 宿主机 19000/19001 避开 Portainer 的 9000
+    # tag 不带 v 前缀；宿主机 19000/19001 避开 Portainer 的 9000
     image: rustfs/rustfs:1.0.7
     logging: *common-logging
     profiles: ["rustfs"]
@@ -501,7 +495,6 @@ services:
 
   # ---------- web ----------
   nginx:
-    # 1.30 为 stable 分支（1.31 为 mainline）
     image: nginx:1.30.9
     logging: *common-logging
     profiles: ["web"]
@@ -555,7 +548,6 @@ services:
       start_period: 20s
 
   redisinsight:
-    # 固定到当前稳定版本，不再使用 latest
     image: redis/redisinsight:3.12.0
     logging: *common-logging
     profiles: ["admin"]
