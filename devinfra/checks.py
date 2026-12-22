@@ -159,67 +159,61 @@ def is_loopback_bind(value: str) -> bool:
     return value.startswith("127.")
 
 
-def check_env_file(root: Path, env: Env, facts: Facts) -> list[CheckResult]:
-    results: list[CheckResult] = []
-    required = facts.required
-    if not required:
-        return [CheckResult(".env.example", "FAIL", "缺少必填密钥模板或模板为空",
-                            "恢复 .env.example（只列必填密钥）")]
+def _check_example_template(root: Path, required: dict[str, str],
+                            ) -> CheckResult | None:
+    """校验 .env.example 覆盖全部必填密钥。"""
     example_path = Path(root) / ".env.example"
     if not example_path.is_file():
-        results.append(CheckResult(".env.example", "FAIL", "缺少 .env.example",
-                                   "恢复只列必填密钥的模板文件"))
-    else:
-        example_keys = set(parse_env_file(example_path))
-        missing_example = sorted(set(required) - example_keys)
-        if missing_example:
-            results.append(CheckResult(
-                ".env.example", "WARN",
-                f"模板缺少必填变量：{', '.join(missing_example)}",
-                "在 .env.example 中补充对应说明与占位值"))
-        else:
-            results.append(CheckResult(".env.example", "PASS",
-                                       f"覆盖全部 {len(required)} 项必填密钥"))
+        return CheckResult(".env.example", "FAIL", "缺少 .env.example",
+                           "恢复只列必填密钥的模板文件")
+    example_keys = set(parse_env_file(example_path))
+    missing_example = sorted(set(required) - example_keys)
+    if missing_example:
+        return CheckResult(
+            ".env.example", "WARN",
+            f"模板缺少必填变量：{', '.join(missing_example)}",
+            "在 .env.example 中补充对应说明与占位值")
+    return CheckResult(".env.example", "PASS",
+                       f"覆盖全部 {len(required)} 项必填密钥")
 
-    path = Path(root) / ".env"
-    if not path.is_file():
-        results.append(CheckResult(".env", "FAIL", "缺少 .env",
-                                   "运行 ./dev init 生成（随机密钥，0600）"))
-    else:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o077:
-            results.append(CheckResult(".env 权限", "FAIL", f"权限过宽：{oct(mode)}",
-                                       "chmod 600 .env"))
-        else:
-            results.append(CheckResult(".env 权限", "PASS", oct(mode)))
-        if env.parse_issues:
-            results.append(CheckResult(
-                ".env 格式", "WARN",
-                f"发现 {len(env.parse_issues)} 处解析问题："
-                + "；".join(env.parse_issues[:3]),
-                "检查 .env 引号、转义与 '=' 语法"))
 
-        missing: list[str] = []
-        weak: list[str] = []
-        for name in sorted(required):
-            value = env.get(name)
-            if value is None or value == "":
-                missing.append(name)
-                continue
-            reason = _weak_reason(value, name)
-            if reason:
-                weak.append(f"{name}（{reason}）")
-        if missing:
-            results.append(CheckResult(
-                "必填密钥", "FAIL", f"缺少 {len(missing)} 项：{', '.join(missing)}",
-                "运行 ./dev init（已有 .env 时按提示补齐）"))
-        elif weak:
-            results.append(CheckResult(
-                "密钥强度", "FAIL", f"弱密钥：{'; '.join(weak)}",
-                "改成强随机串（openssl rand -hex 24）并同步更新对应服务密码"))
-        else:
-            results.append(CheckResult("必填密钥", "PASS",
-                                       f"{len(required)} 项齐全且非弱值"))
+def _check_env_file_permissions(path: Path) -> CheckResult:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        return CheckResult(".env 权限", "FAIL", f"权限过宽：{oct(mode)}",
+                           "chmod 600 .env")
+    return CheckResult(".env 权限", "PASS", oct(mode))
+
+
+def _check_required_secrets(env: Env, required: dict[str, str],
+                            ) -> CheckResult | None:
+    """逐项检查必填密钥：缺失与弱值合并为一条结果。"""
+    missing: list[str] = []
+    weak: list[str] = []
+    for name in sorted(required):
+        value = env.get(name)
+        if value is None or value == "":
+            missing.append(name)
+            continue
+        reason = _weak_reason(value, name)
+        if reason:
+            weak.append(f"{name}（{reason}）")
+    if missing:
+        return CheckResult(
+            "必填密钥", "FAIL", f"缺少 {len(missing)} 项：{', '.join(missing)}",
+            "运行 ./dev init（已有 .env 时按提示补齐）")
+    if weak:
+        return CheckResult(
+            "密钥强度", "FAIL", f"弱密钥：{'; '.join(weak)}",
+            "改成强随机串（openssl rand -hex 24）并同步更新对应服务密码")
+    return CheckResult("必填密钥", "PASS",
+                       f"{len(required)} 项齐全且非弱值")
+
+
+def _check_compose_variable_hygiene(env: Env, facts: Facts,
+                                    ) -> list[CheckResult]:
+    """compose 变量视角：敏感默认值、未强制必填、多余键、项目名覆盖。"""
+    results: list[CheckResult] = []
 
     weak_defaults = sorted(
         name for name, ref in facts.variables.items()
@@ -245,6 +239,7 @@ def check_env_file(root: Path, env: Env, facts: Facts) -> list[CheckResult]:
         results.append(CheckResult(".env 多余键", "WARN",
                                    f"compose.yaml 未引用：{', '.join(unknown)}",
                                    "确认无用后可删除"))
+
     project_name_sources = []
     if "COMPOSE_PROJECT_NAME" in env.file_values:
         project_name_sources.append(".env")
@@ -267,7 +262,12 @@ def check_env_file(root: Path, env: Env, facts: Facts) -> list[CheckResult]:
             "环境覆盖", "INFO",
             f"{len(overridden)} 个变量由 .env 覆盖了 compose 默认值："
             f"{', '.join(overridden)}"))
+    return results
 
+
+def _check_bind_and_host(env: Env) -> list[CheckResult]:
+    """BIND_ADDR 与 INFRA_HOST 的合法性及组合暴露面提示。"""
+    results: list[CheckResult] = []
     bind = env.get("BIND_ADDR")
     if bind:
         err = validate_bind_addr(bind)
@@ -290,6 +290,38 @@ def check_env_file(root: Path, env: Env, facts: Facts) -> list[CheckResult]:
                 "局域网地址", "WARN",
                 f"已设置 INFRA_HOST={infra}，但端口仍只绑定回环地址",
                 "局域网访问需同时设置 BIND_ADDR=0.0.0.0 并 ./dev up 重建容器"))
+    return results
+
+
+def check_env_file(root: Path, env: Env, facts: Facts) -> list[CheckResult]:
+    results: list[CheckResult] = []
+    required = facts.required
+    if not required:
+        return [CheckResult(".env.example", "FAIL", "缺少必填密钥模板或模板为空",
+                            "恢复 .env.example（只列必填密钥）")]
+
+    example = _check_example_template(root, required)
+    if example:
+        results.append(example)
+
+    path = Path(root) / ".env"
+    if not path.is_file():
+        results.append(CheckResult(".env", "FAIL", "缺少 .env",
+                                   "运行 ./dev init 生成（随机密钥，0600）"))
+    else:
+        results.append(_check_env_file_permissions(path))
+        if env.parse_issues:
+            results.append(CheckResult(
+                ".env 格式", "WARN",
+                f"发现 {len(env.parse_issues)} 处解析问题："
+                + "；".join(env.parse_issues[:3]),
+                "检查 .env 引号、转义与 '=' 语法"))
+        secret = _check_required_secrets(env, required)
+        if secret:
+            results.append(secret)
+
+    results += _check_compose_variable_hygiene(env, facts)
+    results += _check_bind_and_host(env)
     return results
 
 
