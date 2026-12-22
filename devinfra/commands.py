@@ -411,7 +411,7 @@ def _collect_preserved_lines(path: Path, required: dict[str, str]) -> list[str]:
     return preserved
 
 
-def _plan_init(root: Path, path: Path, required: dict[str, str],
+def _plan_init(path: Path, required: dict[str, str],
                rotate_secrets: bool) -> _InitPlan:
     """决定每个必填密钥是保留、轮换还是新生成。"""
     existing_values = parse_env_file(path) if path.is_file() else {}
@@ -431,7 +431,7 @@ def _plan_init(root: Path, path: Path, required: dict[str, str],
 
 
 def _render_init_content(root: Path, path: Path, required: dict[str, str],
-                         plan: _InitPlan, rotate_secrets: bool) -> str:
+                         plan: _InitPlan) -> str:
     """按 plan 渲染新 .env 的全部内容。"""
     descriptions = secret_descriptions(root)
     existing_values = parse_env_file(path) if path.is_file() else {}
@@ -470,8 +470,8 @@ def do_init(root: Path, force: bool = False, rotate_secrets: bool = False) -> in
     if path.exists() and not force:
         raise DevError(".env 已存在，拒绝覆盖（如需重建请加 --force，默认保留已有密钥；"
                        "显式轮换请加 --force --rotate-secrets）")
-    plan = _plan_init(root, path, required, rotate_secrets)
-    content = _render_init_content(root, path, required, plan, rotate_secrets)
+    plan = _plan_init(path, required, rotate_secrets)
+    content = _render_init_content(root, path, required, plan)
     _atomic_write(path, content)
 
     details = []
@@ -516,7 +516,11 @@ def do_doctor(root: Path, facts: Facts, env: Env, catalog: Catalog,
 
 
 def _exec_or_logs(root: Path, args: list[str], service: str,
-                  success_hint: str) -> int:
+                  success_hint: str | None) -> int:
+    """exec/logs 的共享形状：非零退出时区分「未知服务」与「未运行」。
+
+    success_hint 为 None 时用 exec 专用文案（含子进程退出码）。
+    """
     """exec/logs 的共享形状：非零退出时区分「未知服务」与「未运行」。"""
     compose_env = light_compose_env(root)
     proc = compose(root, args, profiles=["*"], capture=False, check=False,
@@ -543,7 +547,7 @@ def run_exec(root: Path, service: str, raw_cmd: list[str]) -> int:
     # exec 的提示含子进程退出码，传 None 走共享形状里的专门文案。
     return _exec_or_logs(
         root, ["exec", "-it" if tty else "-T", service, *command], service,
-        None)  # type: ignore[arg-type]
+        None)
 
 
 def run_logs(root: Path, service: str, follow: bool, tail: int | None) -> int:
