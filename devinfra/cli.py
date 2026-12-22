@@ -10,10 +10,10 @@ from pathlib import Path
 
 from .catalog import Catalog, load_catalog
 from .checks import CheckResult, check_runtime
-from .docker_cli import compose, placeholder_env
+from .docker_cli import compose
 from .envfile import Env
 from .errors import DevError
-from .facts import Facts, load_facts, load_required
+from .facts import Facts, load_facts
 
 # 命令实现集中在 commands.py，这里只做分发。
 from . import commands as cmd_mod
@@ -33,19 +33,13 @@ def _load_context(root: Path, env: Env) -> tuple[Facts, Catalog]:
     except DevError:
         # 缺失/空密钥会让 `compose config` 失败，用占位值重试，
         # 让只读命令与 .env 检查仍可用。
-        _, compose_env = _light_env(root)
+        compose_env = cmd_mod.light_compose_env(root)
         if compose_env is None:
             raise DevError(
                 "compose 配置不可读且 .env 必填密钥齐全，"
                 "请检查 compose.yaml / catalog.toml") from None
         facts = load_facts(root, extra_env=compose_env)
     return facts, catalog
-
-
-def _needs_placeholder(root: Path, env: Env,
-                       required: dict[str, str] | None = None) -> bool:
-    names = load_required(root) if required is None else required
-    return any(not env.get(name) for name in names)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,15 +120,6 @@ def _strip_dash(args: list[str]) -> list[str]:
     return args[1:] if args and args[0] == "--" else args
 
 
-def _light_env(root: Path, required: dict[str, str] | None = None
-               ) -> tuple[Env, dict[str, str] | None]:
-    """加载 .env 并按需返回占位 env（供只读/拆除命令容忍缺失密钥）。"""
-    env = Env.load(root)
-    compose_env = (placeholder_env(root, required)
-                   if _needs_placeholder(root, env, required) else None)
-    return env, compose_env
-
-
 def _doctor_without_facts(root: Path, env: Env, json_output: bool) -> int:
     results = check_runtime()
     results.append(CheckResult(
@@ -185,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             passthrough = _strip_dash(args.args)
             if not passthrough:
                 raise DevError("用法：./dev compose -- <docker compose 参数...>")
-            compose_env = _light_env(root)[1]
+            compose_env = cmd_mod.light_compose_env(root)
             return compose(root, passthrough, profiles=None, capture=False,
                            check=False, progress=False, env=compose_env).returncode
 
@@ -204,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
                           force=args.force, dry_run=args.dry_run,
                           timeout=args.wait_timeout)
             return 0
-        _, compose_env = _light_env(root, facts.required)
+        compose_env = cmd_mod.light_compose_env(root, facts.required)
         if cmd == "down":
             cmd_mod.do_down(root, facts, catalog, args.targets,
                             force=args.force, compose_env=compose_env)

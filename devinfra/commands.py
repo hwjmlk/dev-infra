@@ -514,14 +514,17 @@ def run_clean(root: Path, yes: bool) -> int:
     return 0
 
 
-def light_compose_env(root: Path) -> dict[str, str] | None:
+def light_compose_env(root: Path,
+                      required: dict[str, str] | None = None
+                      ) -> dict[str, str] | None:
     """只读/拆除命令用的占位 env：缺失密钥时以占位值填充进程环境。
 
-    独立小助手：读取 .env 判断必填密钥是否齐全，齐全则返回 None
-    （compose 直接用进程环境），缺失则返回占位 dict。
+    读取 .env 判断必填密钥是否齐全，齐全则返回 None（compose 直接用
+    进程环境），缺失则返回占位 dict。required 可由调用方传入以省去
+    一次 compose config 子进程。
     """
     env = Env.load(root)
-    required = load_required(root)
+    required = load_required(root) if required is None else required
     if all(env.get(name) for name in required):
         return None
     return placeholder_env(root, required)
