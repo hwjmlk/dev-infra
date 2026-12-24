@@ -1,3 +1,1 @@
-"""dev-infra CLI 包。"""
-
-__version__ = "0.2.0"
+"""dev-infra 包：macOS 本地 Java 中间件栈工具。"""

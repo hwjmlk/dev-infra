@@ -1,5 +1,6 @@
 # 本地环境配置（含密码，模板 .env.example 保留）
 .env
+.dev-infra.lock
 .env.*
 !.env.example
 
@@ -17,15 +18,9 @@
 # Python 缓存与构建产物
 __pycache__/
 *.pyc
-.pytest_cache/
-.mypy_cache/
 .ruff_cache/
 .venv/
-.coverage
-htmlcov/
-*.egg-info/
-artifacts/
 
 # 本地助手工作区
-.workbuddy/
 .workbuddy-ai/
+.claude/

@@ -1,147 +1,160 @@
 # dev-infra
 
-通用 Java 开发中间件栈：macOS + Docker Desktop / Kiri 的本机基础设施。工具链（JDK / Maven）
-留在本机，容器只跑 MySQL、Redis、Nacos、Kafka 等中间件。不是生产编排。
+macOS 本机的 Docker 中间件开发栈：一条 `./dev` 命令管理 MySQL、Redis、Nacos、Kafka 等 23 个服务。
+JDK / Maven 等工具链留在本机，容器只跑中间件。**仅用于本机开发，不是生产编排。**
 
-## 快速开始
+## 前置条件
+
+- Docker Desktop 或 Kiri（Docker Compose v2）
+- Python 3.11+
+- `./dev` 只用 Python 标准库，无需安装任何依赖
+
+## 5 分钟上手
 
 ```bash
-./dev init     # 生成 .env（随机密钥，权限 0600）；已有 .env 时拒绝覆盖
-./dev up       # 默认栈 core：MySQL + Redis（仅绑定 127.0.0.1）
-./dev doctor   # 体检：密钥 / 端口 / 内存 / 镜像 / compose 约定 / 元数据
-./dev urls     # 当前运行中服务的地址
-./dev help     # 全部命令与选项
+./dev init      # 按 spec.toml 生成 .env（强随机密钥，权限 0600）；已有 .env 时拒绝覆盖
+./dev up        # 启动默认组 core：mysql + redis（只绑定 127.0.0.1）
+./dev urls      # 查看运行中服务的访问地址（取容器实际端口）
+./dev doctor    # 体检：密钥、host、端口、内存、互斥槽位、匿名卷、MySQL 凭据一致性
+./dev down      # 停止并移除容器（保留数据卷）
 ```
 
-前置条件：Docker（Compose v2）与 Python 3.11+。`./dev` 仅用标准库，无第三方依赖。
+更多用法：
+
+```bash
+./dev up nacos              # 按服务名启动（自动带上前置依赖）
+./dev up mq                 # 按分组启动：kafka + rocketmq + rabbitmq
+./dev up mysql --dry-run    # 只做预检并打印将执行的 compose 命令，不改动任何东西
+./dev logs mysql -f         # 跟随日志
+./dev exec redis -- redis-cli ping
+./dev clean --yes           # 删除全部容器、网络与数据卷（不可逆）
+```
+
+不确定某个命令有哪些参数时，看 `./dev help` 或 `./dev help <命令>`。
+
+## 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `./dev up [目标...]` | 启动服务或分组（默认 `core`）。`--dry-run` 只预检预览；`--force` 跳过端口与内存检查；`--auto-fix-ports` 启动前自动修正联动的端口变量（`--dry-run` 仅预览不写 `.env`） |
+| `./dev down [目标...]` | 停止并移除容器（保留数据卷）。不带参数作用于整个项目；`--force` 忽略反向依赖保护 |
+| `./dev stop [目标...]` | 只停止容器，不删除 |
+| `./dev restart <目标...>` | 重启现有容器；`--recreate` 按 `up` 的完整流程重建（含预检与后置验证） |
+| `./dev pull [目标...]` | 拉取镜像（默认全部 23 个服务） |
+| `./dev ps` | 查看全部服务状态、端点与配置是否同步 |
+| `./dev urls [目标...]` | 查看访问地址，默认只显示运行中的服务；`--all` 显示全部 |
+| `./dev diff [目标...]` | 对比期望与实际：配置（hash+端口）、镜像 ID、健康状态三维是否漂移 |
+| `./dev doctor [--fix-ports]` | 体检；`--fix-ports` 会把写错的联动端口变量修正并写回 `.env` |
+| `./dev env` | 列出变量当前有效值（密钥脱敏）与来源 |
+| `./dev versions` | 列出各服务镜像版本、内存与分组 |
+| `./dev logs <服务> [-f] [--tail N]` | 查看日志；`-f` 跟随直到 Ctrl-C |
+| `./dev exec <服务> -- <命令...>` | 在容器内执行命令，退出码原样透传 |
+| `./dev init [--force] [--rotate-secrets]` | 生成或补齐 `.env`；`--force` 保留已有配置；`--rotate-secrets` 只重写文件里的密钥，不改数据库密码 |
+| `./dev init --example` | 重新生成 `.env.example` 模板 |
+| `./dev rotate-secret mysql [--new-password PW] [--old-password PW] [--dry-run]` | 在线修改 MySQL 密码：验证旧密码 → 库内改密 → 写 `.env` → 重建容器 → 新密码验证；中途失败自动回滚 |
+| `./dev clean [--yes] [--dry-run]` | 删除全部容器、网络与数据卷；非交互环境必须加 `--yes` |
+| `./dev compose -- <参数...>` | 直接透传任意 `docker compose` 命令（不注入 profile，不设内部超时） |
+| `./dev help [命令]` | 查看全部命令或某个命令的帮助 |
+
+## 关键概念
+
+**目标：服务名或分组**
+服务名（如 `mysql`、`nacos`）和分组名（profile：`db`、`mq`、`nacos`、`search`、`tx`、`observe`、
+`minio`、`rustfs`、`web`、`admin`，以及默认组 `core`）都可以作为目标。
+`up` 会自动补齐依赖；`down` / `stop` 只作用于你点名的目标，如果运行中的服务依赖它，会拒绝并提示，除非加 `--force`。
+
+**启动前预检**
+`up` 和 `restart --recreate` 执行前会检查：目标服务所需密钥是否齐全且足够强、`BIND_ADDR` / host 配置是否合法、
+端口是否被占用、内存预算是否够用、互斥槽位是否冲突。
+`--force` 只跳过端口与内存检查，不会跳过密钥、host、项目名或互斥槽位。
+
+**端口与 `.env`**
+所有端口默认只绑定 `127.0.0.1`。端口被占用时，在 `.env` 里改对应的 `*_PORT` 即可。
+Nacos 的 `NACOS_GRPC_PORT` 与 `NACOS_PORT` 有 `+1000` 的联动关系：不写时会自动派生，写错时
+`./dev doctor --fix-ports` 或 `./dev up nacos --auto-fix-ports` 会帮你改回来。
+改完 `.env` 后，需要 `./dev up <服务>` 或 `./dev restart <服务> --recreate` 才会生效。
+
+**密钥与 MySQL 改密**
+密钥保存在 `.env`（已 gitignore，权限 0600），模板 `.env.example` 由 `spec.toml` 生成并提交。
+`./dev doctor` 会用 `.env` 里的密码实际登录运行中的 MySQL 验证是否一致。
+改 MySQL 密码用 `./dev rotate-secret mysql`（在线改库并同步 `.env` 与容器）；
+`./dev init --force --rotate-secrets` 只改文件不改库，仅适合准备删卷重建的场景。
+
+**数据卷与匿名卷**
+持久化数据统一使用顶层声明的命名卷；镜像自带的 `VOLUME` 路径（如 Kafka 的 `/etc/kafka/secrets`、
+RocketMQ Dashboard 的 `/tmp`）用 `tmpfs` 覆盖，不产生匿名卷。
+`./dev doctor` 与 `./dev up` / `./dev restart --recreate` 预检会检查 compose 匿名挂载以及镜像 `VOLUME` 是否被命名卷或 `tmpfs` 覆盖，未覆盖会直接阻断启动；运行中容器若已挂载匿名卷会给出 WARN。
+
+**互斥槽位与内存**
+`minio` 与 `rustfs` 只能二选一。内存预算为 Docker VM 内存 × 0.9；23 个服务合计约 18.75g，
+不要一次全起，按需选择服务或分组。
+
+## 输出格式与退出码
+
+- 默认输出人类可读文本；步骤进度和日志走 stderr，最终结果走 stdout。
+- `--json`（等同 `--output json`）：成功和失败都向 stdout 输出单个合法 JSON 对象：
+
+  ```json
+  { "ok": true, "command": "up", "data": {}, "error": null }
+  ```
+
+  失败时 `ok=false`，`error` 含 `{code, message}`；预检失败时附带 `error.findings`，每项含
+  `code` / `severity` / `subject` / `title` / `message` / `fix`。
+- 变更命令加 `--stream jsonl`：输出 NDJSON 事件流（`step_started` / `output_line` / `step_finished`），
+  最后一行固定是 `type="result"` 的结果对象；输出中的密钥明文会被替换为 `********`。
+- `logs` / `exec` / `compose` 是直接透传子进程输出的命令，不支持 `--json` / `--output` / `--stream`，传入会返回用法错误（退出码 2）。
+- 交互确认被取消（如 `clean` 输入 `no`）时按失败处理：退出码 1，`error.code` 为 `cancelled`。
+- 端口偏移 `port_offsets` 的 `base` / `target` 必须为 1–65535 且 `target > base`，写错会在加载 `spec.toml` 时报错（退出码 3）。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功（`diff` 只要对比成功即返回 0，漂移状态看数据里的 `state`） |
+| `1` | 预检未通过，或 `doctor` 有阻断项 |
+| `2` | 参数/用法错误 |
+| `3` | `spec.toml` 格式或字段错误 |
+| `4` | Docker / Compose 不可用 |
+| `5` | Compose 变更或密码轮换失败（结果状态见输出中的 `status`） |
+| `6` | 项目锁冲突（有另一个变更命令正在运行） |
+| 其它 | `exec` / `logs` / `compose` 透传子进程的退出码 |
+
+## 安全与注意事项
+
+- 本机开发栈：管理台大多没有鉴权，Elasticsearch/Kibana 关闭了 security，Portainer 挂载了 `docker.sock`。
+  不要在不可信网络上把 `BIND_ADDR` 设为 `0.0.0.0`。
+- `rocketmq-broker` 不挂数据卷，`down` 后消息会丢失。
+- 变更命令会在项目锁内串行执行，防止并发修改互相踩踏；`--dry-run` 与只读 `doctor` 使用共享锁，可与只读操作并发。
+- 执行失败不会自动重试副作用命令；超时状态会标记为 `unknown`，先用 `./dev diff` / `./dev ps` 核实。
 
 ## 项目结构
 
 ```text
-compose.yaml        运行时事实源：23 个服务的镜像、端口、内存、依赖、profile、healthcheck
-catalog.toml        展示元数据唯一事实源：URI / UI / 互斥组 / allow_latest
-dev                 唯一入口（薄启动器）
-devinfra/           CLI 实现（标准库）
-  __init__.py       包版本
-  errors.py         面向用户的 DevError（CLI 打印不带 traceback）
-  envfile.py        .env 解析、脱敏、密钥说明
-  facts.py          Compose 事实快照、变量/端口/依赖图
-  catalog.py        catalog.toml 加载
-  checks.py         密钥/端口/内存/镜像/不变量/元数据检查
-  docker_cli.py     Docker/Compose 调用、缓存与批量端口发现
-  commands.py       子命令实现与输出
-  cli.py            参数解析与命令分发
-config/             Nginx / Prometheus / RocketMQ 静态配置与模板
-docs/pitfalls.md    踩坑与兼容说明
-tests/              单元测试与隔离冒烟测试
-.env.example        必填密钥模板
-pyproject.toml      ruff / mypy / basedpyright 静态检查配置（测试用 stdlib unittest）
+compose.yaml      23 个服务的编排定义（镜像、端口、依赖、健康检查、内存上限）
+spec.toml         领域清单：变量规则、密钥要求、凭据变量（credential_var）、互斥槽位、端口偏移、endpoints
+.env.example      环境变量模板（由 spec.toml + compose.yaml 生成）
+dev               唯一入口脚本
+devinfra/
+  domain/         纯领域逻辑：规格解析、策略规则、执行计划、diff、Finding 文案
+  ports.py        对外的端口接口定义（Protocol）
+  adapters/       docker compose / docker 探测 / .env 读写 / 文件锁的具体实现
+  app/            用例编排：观测、预检、事务执行、密钥初始化与轮换、查询
+  cli/            参数解析、命令表、输出渲染与退出码
+config/           Nginx / Prometheus / RocketMQ 静态配置与模板
+docs/             维护者文档：中间件踩坑与 CLI 实现笔记
+tests/            128 个单元与契约测试
 ```
 
-`./dev` 是 Docker Compose 的薄封装：起停、依赖顺序、健康等待、profile 激活交给
-`docker compose` 原生能力；脚本负责目标展开、策略检查、地址查询与日常命令。
-展示元数据只存在于 `catalog.toml`，`./dev doctor` 会校验它与 `compose.yaml` 一致。
-
-## 命令
-
-| 命令 | 说明 |
-| --- | --- |
-| `./dev up [目标...]` | 启动服务或分组（默认 `core`）；`--dry-run` 只做检查并打印计划，`--force` 跳过端口与内存检查，`--wait-timeout N` 调整等待秒数 |
-| `./dev down [目标...]` | 停止并移除容器与网络（保留数据卷）；`--force` 忽略反向依赖保护 |
-| `./dev stop [目标...]` | 仅停止容器；`--force` 忽略反向依赖保护 |
-| `./dev restart <服务...>` | 重启现有容器；`--recreate` 按当前 `.env`/compose 重建 |
-| `./dev ps` | 全部服务状态（含未创建/已停止）；`--json` |
-| `./dev urls [目标...]` | 服务地址，默认仅运行中服务；`--all` 显示全部，`--json` |
-| `./dev env` | 变量默认值、当前值与来源（密钥按名称脱敏）；`--json` |
-| `./dev versions` | 服务镜像与版本；`--json` |
-| `./dev doctor` | 只读体检；`--json` |
-| `./dev logs <服务> [-f] [--tail N]` | 查看日志 |
-| `./dev exec <服务> -- <命令...>` | 容器内执行命令；TTY 自动 `-it`，非 TTY 用 `-T`，透传真实退出码 |
-| `./dev pull [目标...]` | 拉取镜像（缺省为全部服务） |
-| `./dev init [--force] [--rotate-secrets]` | 生成或补齐 `.env`；`--force` 保留已有密钥，`--rotate-secrets` 显式轮换全部密钥 |
-| `./dev clean` | 删除全部容器、网络与数据卷（不可逆，需输入 `yes` 确认；`--yes` 跳过） |
-| `./dev compose -- <参数...>` | 逃生口：透传 `docker compose`（不强制注入 profile） |
-| `./dev help [主题]` | 无参显示全部命令；带主题显示该命令帮助 |
+## 开发与测试
 
 ```bash
-./dev up mq                       # RabbitMQ + Kafka + RocketMQ 及各自 UI
-./dev up kafka kafka-ui           # 只起 Kafka 与 Kafka UI
-./dev up mq search                # 目标可叠加多个分组
-./dev restart mysql --recreate    # 使 .env / compose 变更生效
+python3 -m pip install -r requirements-dev.txt
+ruff check devinfra tests
+ruff format --check devinfra tests
+basedpyright
+python3 -m unittest discover -s tests -v
 ```
 
-## 约定
+测试覆盖领域纯函数、规则与文案、适配器与文件锁、事务与密码轮换回滚、CLI 输出契约；
+CI 还会跑无 `.env` 的 `docker compose config -q`、`.env.example` 同步检查与真实 Docker 冒烟。
 
-### 服务与分组
-
-- 服务名（`mysql`、`kafka`）和分组名（即 profile：`db`、`mq`、`nacos`、`search`、`tx`、
-  `observe`、`minio`、`rustfs`、`web`、`admin`）都可作为目标；无 profile 的 `mysql`、`redis`
-  属于默认组 `core`。没有 `all` 预设，按需选择。
-- 只启动显式选中的服务，不会顺带起同组其它服务；`./dev up kafka-ui` 会自动带上依赖的 `kafka`。
-- `db` 组包含 `mongodb`、`mongo-express`、`postgres`。`mongo-express` 依赖 `mongodb`，已启用
-  Basic Auth：用户名 `MONGO_EXPRESS_USER`（默认 `admin`），密码复用 `MONGO_ROOT_PASSWORD`。
-- `minio`（镜像 `pgsty/silo`）与 `rustfs` 互斥，同时选中会被拒绝。
-
-### 护栏与恢复
-
-- 启动前检查：缺密钥、弱密钥、端口被占（含项目内端口冲突）、内存超预算、`latest` 镜像违规、
-  互斥组同时选中、compose 约定或元数据不一致。任一失败即拒绝并给出修复命令。
-- 内存预算 = Docker VM 内存 × 0.9，`mem_limit` 之和为保守上限估算；`--force` 只越过端口与内存检查。
-  全套 23 个服务 `mem_limit` 合计约 18.75g，常见 8 GiB VM 预算约 7.05g，**不能一次全起**，
-  按分组或服务按需启动。
-- `doctor` 在缺少或弱 `.env` 时仍输出完整报告；`versions/ps/urls/env` 不因 `.env` 缺失失败；
-  `down/stop/clean` 在必填变量缺失时用占位环境完成 Compose 解析，仍可清理已有容器。
-- 占位环境仅用于拆除/只读/日志场景：`restart --recreate` 在缺必填密钥时拒绝并提示 `./dev init`；
-  `./dev compose` 不注入占位环境，缺密钥时由 Compose 自然报错，避免用假密码创建容器。
-- `BIND_ADDR`、`INFRA_HOST`、`ROCKETMQ_HOST` 在调用 `docker compose config` 前先做合法性校验；
-  `doctor` 配置读取失败时保留原始根因。
-
-### 配置与生效方式
-
-- 敏感配置放在 `.env`（已 gitignore）；`.env.example` 只列 11 项必填密钥并提交。
-- `compose.yaml` 中标 `:?` 的变量为必填，缺失时 `docker compose config` 直接报错。
-- 数据面端口默认标准值；除 RocketMQ broker 的 10911/10909/10912 外均参数化为 `${VAR:-默认值}`，
-  冲突时在 `.env` 覆盖（如 `MYSQL_PORT=13306`）。
-- 所有端口默认只绑定 `127.0.0.1`（`BIND_ADDR` 只接受 IPv4，如 `127.0.0.1`、`0.0.0.0`；
-  写主机名或 `localhost` 会被 Compose 拒绝）。需要局域网访问时在 `.env` 设置
-  `BIND_ADDR=0.0.0.0` 与 `INFRA_HOST=<宿主机 LAN IP>`；`./dev urls` 与 Kafka 广播地址使用
-  `INFRA_HOST`（默认 `localhost`）。RocketMQ broker 广播地址独立由 `ROCKETMQ_HOST` 控制
-  （默认 `host.docker.internal` 供容器内 dashboard 访问）；宿主机客户端需在 `/etc/hosts`
-  添加 `127.0.0.1 host.docker.internal`，或设置 `ROCKETMQ_HOST=<LAN IP>` 并暴露端口。
-- 修改 `.env` 的端口/密码/`BIND_ADDR`/`INFRA_HOST`/`ROCKETMQ_HOST` 或 `compose.yaml` 的镜像/环境后，需
-  `./dev up <服务>` 或 `./dev restart <服务> --recreate` 重建容器（`--recreate` 会先做启动前检查）；
-  仅 `./dev restart` 复用旧容器环境。
-  `config/nginx`、`config/prometheus`、`config/rocketmq` 为 bind mount，改完 `./dev restart <服务>` 生效。
-- 不要设置 `COMPOSE_PROJECT_NAME`：项目名由 `compose.yaml` 顶层 `name: dev-infra` 决定，
-  不一致会让卷前缀悄悄改名。
-- 容器间用服务名互访（`mysql:3306`）；容器访问宿主机用 `host.docker.internal`。
-- 不设置 `restart` 策略：Docker 重启后不自动拉起，按需 `./dev up`。
-- RocketMQ 数据不持久化（broker 故意不挂 store 卷），`./dev down` 后数据丢失。
-
-### 版本策略
-
-固定到稳定分支的当前 patch（LTS / 长期维护线 / stable），不追大版本与刚发布的新分支：
-MySQL 8.4.13（8.4 LTS）、Redis 8.2.13、PostgreSQL 18.7、MongoDB 8.3.18、RabbitMQ 4.4.2-management、
-Kafka 4.3.2、Elasticsearch/Kibana 9.5.8、Seata 2.6.0.jdk21、Prometheus v3.13.7（LTS）、
-Grafana 13.4.0、RustFS 1.0.7、nginx 1.30.9（stable）、Portainer 2.45.6、Adminer 6.3.2、
-RedisInsight 3.12.0。所有镜像均钉到具体版本（`catalog.toml` 的 `allow_latest` 为空），
-`./dev versions` 可查看当前清单。
-
-### compose 书写规约
-
-- 一个服务只写一个 `profile`（分组与展示都以它为准）。
-- `healthcheck` 写在服务块内；无法命令式探活的服务用 `healthcheck: disable: true`（如 `portainer`）。
-- 每个服务必须有 `mem_limit` 与 `logging` 轮转。
-- 以上约定及 `catalog.toml` 与 `compose.yaml` 的一致性由 `./dev doctor` 校验。
-- 新增服务：在 `compose.yaml` 添加定义；需要连接串或 UI 地址展示时在 `catalog.toml` 补表项。
-
-### 安全
-
-本机开发栈。管理台（Adminer、Kafka UI、RocketMQ Dashboard、RedisInsight 等）大多无内置鉴权；
-Elasticsearch/Kibana 为本地开发关闭 security；Portainer 挂载 `docker.sock` 等价宿主机 root 权限。
-请勿在不可信网络将 `BIND_ADDR` 设为 `0.0.0.0`。
-
-## 文档
-
-- `docs/pitfalls.md`：各中间件的实测踩坑、兼容性与配置细节。
-- `docs/review-2026-12-22.md`：深度审查报告、问题定位、稳定版本决策与真实 Docker 测试记录。
+中间件相关的问题与兼容性说明见 [docs/pitfalls.md](docs/pitfalls.md)；
+CLI 内部实现约定与踩坑原因见 [docs/implementation-notes.md](docs/implementation-notes.md)。

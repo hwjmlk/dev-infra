@@ -7,23 +7,70 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dev dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Validate compose config and spec template sync
+        run: |
+          # 密钥为 ${VAR:-}，无 .env 时 config 必须成功
+          docker compose --profile '*' config -q
+          ./dev init --example
+          git diff --exit-code .env.example
+      - name: Lint
+        run: ruff check devinfra tests
+      - name: Format check
+        run: ruff format --check devinfra tests
+      - name: Type check (basedpyright)
+        run: basedpyright
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+
+  smoke:
+    # 真实容器冒烟：覆盖启动依赖闭包、健康检查与自定义宿主机端口回归。
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 避开 GitHub runner 上可能预装/运行的 MySQL(3306)/Postgres 等默认端口服务
+      MYSQL_PORT: "13306"
+      REDIS_PORT: "16379"
+      MONGO_PORT: "27018"
+      MONGO_EXPRESS_PORT: "18081"
+      KAFKA_PORT: "19092"
+      KAFKA_UI_PORT: "18899"
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
-      - name: Validate compose config
+      - name: Init isolated env
+        run: ./dev init
+      - name: Smoke core (mysql + redis)
         run: |
-          cp .env.example .env
-          chmod 600 .env
-          docker compose --profile '*' config -q
-      - name: Install linters
-        run: python -m pip install ruff==0.17.8 mypy==2.5.0 basedpyright==1.40.2
-      - name: Lint
-        run: ruff check devinfra tests
-      - name: Type check
-        run: mypy devinfra
-      - name: Type check (basedpyright)
-        run: basedpyright
-      - name: Tests
-        run: python -m unittest discover -s tests -v
+          ./dev up mysql redis --wait-timeout 240
+          ./dev ps --output json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]'
+          ./dev diff mysql redis
+          ./dev urls
+          ./dev exec mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin ping -uroot --silent'
+      - name: Down core
+        run: ./dev down mysql redis
+      - name: Smoke db pair (mongodb + mongo-express Basic Auth /status)
+        run: ./dev up mongodb mongo-express --wait-timeout 240
+      - name: Down db pair
+        run: ./dev down
+      - name: Smoke mq pair (kafka + kafka-ui with custom KAFKA_PORT)
+        run: |
+          ./dev up kafka kafka-ui --wait-timeout 300
+          ./dev urls kafka | grep ':19092'
+      - name: Cleanup all containers and volumes
+        if: always()
+        run: |
+          ./dev clean --yes || docker compose --profile '*' down -v --remove-orphans

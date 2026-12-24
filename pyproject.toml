@@ -1,9 +1,4 @@
-[project]
-name = "dev-infra"
-version = "0.2.0"
-description = "macOS local Java middleware stack (Docker Compose wrapper)"
-requires-python = ">=3.11"
-dependencies = []
+# ruff / basedpyright 配置；本仓库通过 ./dev 脚本直接运行，不作为 Python 包打包发布。
 
 [tool.ruff]
 target-version = "py311"
@@ -11,20 +6,14 @@ line-length = 100
 extend-exclude = ["dev"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
-
-[tool.mypy]
-python_version = "3.11"
-files = ["devinfra"]
-check_untyped_defs = true
-ignore_missing_imports = true
-warn_unused_ignores = true
+select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.basedpyright]
 pythonVersion = "3.11"
 include = ["devinfra", "tests"]
-exclude = ["**/__pycache__", ".venv", ".mypy_cache", ".ruff_cache", ".ropeproject"]
+exclude = ["**/__pycache__", ".venv", ".ruff_cache"]
 typeCheckingMode = "recommended"
 # argparse 注册、subprocess/compose 副作用调用等无需接收返回值；
 # 该规则噪音大且不指向真实缺陷，关闭。
 reportUnusedCallResult = false
+reportImplicitOverride = false

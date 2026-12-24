@@ -1,7 +1,7 @@
 # dev-infra 运行时事实源（macOS 本机开发，非生产编排）
 #
 # - 入口：./dev（运行时事实只读本文件）
-# - 展示元数据（URI / UI / 互斥组 / allow_latest）：catalog.toml
+# - 领域清单（密钥规则 / endpoints / 互斥槽位 / allow_latest）：spec.toml
 # - 踩坑与兼容说明：docs/pitfalls.md
 # - 端口默认只绑定 127.0.0.1（BIND_ADDR 只接受 IPv4）；局域网共享需设置 BIND_ADDR=0.0.0.0 与 INFRA_HOST
 # - 分组名 = profile 名；无 profile 的服务归入 core 组（默认栈）
@@ -26,7 +26,7 @@ services:
       - "${BIND_ADDR:-127.0.0.1}:${MYSQL_PORT:-3306}:3306"
     environment:
       <<: *common-env
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-}
     command:
       - --character-set-server=utf8mb4
@@ -51,7 +51,7 @@ services:
       - "${BIND_ADDR:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     environment:
       <<: *common-env
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     # 由 sh 读取环境变量后 exec，避免密码出现在 compose config 与容器 argv
     command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes"]
     volumes:
@@ -74,7 +74,7 @@ services:
     environment:
       <<: *common-env
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     volumes:
       # PG 18+ 使用 pg_ctlcluster 布局，挂载点必须是 /var/lib/postgresql
       - postgres-data:/var/lib/postgresql
@@ -96,7 +96,7 @@ services:
     environment:
       <<: *common-env
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-root}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?请在 .env 中设置 MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-}
     volumes:
       - mongo-data:/data/db
       - mongo-configdb:/data/configdb
@@ -121,7 +121,7 @@ services:
     environment:
       <<: *common-env
       ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_ROOT_USER:-root}
-      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_ROOT_PASSWORD:?请在 .env 中设置 MONGO_ROOT_PASSWORD}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_ROOT_PASSWORD:-}
       # 密码直接拼进 URL，必须为 URL-safe 字符
       ME_CONFIG_MONGODB_URL: mongodb://${MONGO_ROOT_USER:-root}:${MONGO_ROOT_PASSWORD}@mongodb:27017/
       ME_CONFIG_BASICAUTH: "true"
@@ -150,9 +150,9 @@ services:
       PREFER_HOST_MODE: hostname
       JVM_XMS: 256m
       JVM_XMX: 256m
-      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:?请在 .env 中设置 NACOS_AUTH_TOKEN}
-      NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:?请在 .env 中设置 NACOS_AUTH_IDENTITY_KEY}
-      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:?请在 .env 中设置 NACOS_AUTH_IDENTITY_VALUE}
+      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:-}
+      NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:-}
+      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-}
     volumes:
       - nacos-data:/home/nacos/data
     mem_limit: 1g
@@ -176,7 +176,7 @@ services:
       <<: *common-env
       # guest 仅允许 localhost 登录，端口转发场景不可用
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-devuser}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?请在 .env 中设置 RABBITMQ_DEFAULT_PASS}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-}
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
     mem_limit: 1g
@@ -323,6 +323,9 @@ services:
     depends_on:
       rocketmq-namesrv:
         condition: service_healthy
+      # 同时依赖 broker：单独 up rocketmq-dashboard 时自动带起 broker
+      rocketmq-broker:
+        condition: service_healthy
     ports:
       # 容器内实际监听 8082，而非镜像 EXPOSE 的 8080
       - "${BIND_ADDR:-127.0.0.1}:${ROCKETMQ_DASHBOARD_PORT:-8082}:8082"
@@ -434,7 +437,7 @@ services:
     environment:
       <<: *common-env
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?请在 .env 中设置 GRAFANA_ADMIN_PASSWORD}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
     volumes:
       - grafana-data:/var/lib/grafana
     mem_limit: 512m
@@ -457,7 +460,7 @@ services:
     environment:
       <<: *common-env
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?请在 .env 中设置 MINIO_ROOT_PASSWORD（≥12位）}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
     command: server /data --console-address ":9001"
     volumes:
       - minio-data:/data
@@ -481,7 +484,7 @@ services:
       <<: *common-env
       # .env 变量名保持 RUSTFS_ROOT_* 兼容既有配置；容器内用 1.0.7 已支持的新变量名
       RUSTFS_ACCESS_KEY: ${RUSTFS_ROOT_USER:-rustfsadmin}
-      RUSTFS_SECRET_KEY: ${RUSTFS_ROOT_PASSWORD:?请在 .env 中设置 RUSTFS_ROOT_PASSWORD}
+      RUSTFS_SECRET_KEY: ${RUSTFS_ROOT_PASSWORD:-}
     volumes:
       - rustfs-data:/data
       - rustfs-logs:/logs

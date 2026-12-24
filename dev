@@ -3,7 +3,7 @@
 
 import sys
 
-# 与 devinfra.facts.MIN_PYTHON 保持一致；必须在导入 devinfra 之前检查
+# 与 devinfra.domain.models.MIN_PYTHON 保持一致；必须在导入 devinfra 之前检查
 # （Python 3.11 以下连 tomllib 都导入不了，会在 traceback 中裸崩）。
 MIN_PYTHON = (3, 11)
 

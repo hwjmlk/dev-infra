@@ -1,17 +1,13 @@
 # dev-infra 踩坑与兼容说明
 
 `compose.yaml` 中各中间件在 macOS + Docker Desktop / Kiri 下的实测注意事项。
-运行时事实以 `compose.yaml` 为准，展示元数据以 `catalog.toml` 为准；通用约定见 `README.md`。
+运行时事实以 `compose.yaml` 为准，密钥规则 / endpoints / 互斥槽位等声明式策略以 `spec.toml` 为准；通用约定见 `README.md`。
 
 ## 版本策略
 
-- 固定到**稳定分支的当前 patch**（LTS / 长期维护线 / stable），不追大版本与刚发布的新分支。
-- 例：MySQL 8.4.13（8.4 LTS，不升 9.x）、Redis 8.2.13（8.2 维护线）、MongoDB 8.3.18（当前稳定线，
-  与既有 FCV 8.3 数据卷直接兼容）、Kafka 4.3.2（不跳 4.4.0）、RustFS 1.0.7（不跳 1.1.0）、
-  Elasticsearch/Kibana 9.5.8（9.2 已 EOL）、Prometheus v3.13.7（LTS，从 3.17 回退）、
-  Seata 2.6.0.jdk21（Temurin 21 LTS）、nginx 1.30.9（stable）、RabbitMQ 4.4.2-management、
-  RedisInsight 3.12.0。
-- 所有镜像均钉到具体版本，`catalog.toml` 的 `allow_latest` 为空。
+- 所有镜像钉到**稳定分支的当前 patch**（LTS / 长期维护线 / stable），不追大版本与刚发布的新分支；
+  具体版本以 `compose.yaml` 为准。
+- `spec.toml` 的 `allow_latest` 为空，禁止 `latest` 或无 tag 镜像。
 
 ## RocketMQ
 
@@ -36,6 +32,8 @@
   用 `tmpfs: /tmp` 覆盖避免匿名卷。
 - broker 的 10911 写入 `broker.conf` 广播，10909/10912 由 `rocketmq-dashboard` 经
   `host.docker.internal` 访问，三者宿主机映射均固定不可覆盖；冲突时需停止占用进程。
+- `rocketmq-dashboard` 同时依赖 `rocketmq-namesrv` 与 `rocketmq-broker`（均 `service_healthy`），
+  单独 `./dev up rocketmq-dashboard` 会自动带起 namesrv 与 broker，避免出现空集群页面。
 
 ## Kafka
 
@@ -52,9 +50,15 @@
 ## Nacos
 
 - Nacos 3.x 强制鉴权，缺少 `NACOS_AUTH_TOKEN` 等必填变量会启动失败；`NACOS_AUTH_TOKEN` 需为 Base64
-  且解码后至少 32 字节（`./dev init` 生成 48 字节随机值）。
+  且解码后至少 32 字节（`./dev init` 按 `spec.toml` 的 `generator = "base64"` 生成 48 字节随机值）。
+  compose.yaml 中密钥写作 `${VAR:-}` 而非 `${VAR:?}`：缺密钥只在 `./dev up` 或 `./dev restart --recreate`
+  预检中按目标服务的 `required_secrets` 拦截，因此 `down`/`stop`/`clean`/`ps`/`urls` 在 `.env` 缺失或不完整时始终可用。
 - 3.2+ 服务端不兼容 nacos-client 1.x；Boot 3+ 使用 2.x/3.x 客户端不受影响。
 - 探活使用 gRPC 9848 的 TCP 端口（控制台 8848 需鉴权，302/401 不适合做健康判据）。
+- **gRPC `+1000` 端口偏移**：Nacos Java 客户端默认按 `HTTP 端口 + 1000` 推导 gRPC 端口（除非显式指定客户端
+  gRPC 端口或偏移参数）。容器内始终监听 `8848`/`9848`，但宿主机映射若把 `NACOS_PORT` 改成 `18848` 而保留
+  `NACOS_GRPC_PORT=9848`，客户端会尝试连接宿主机 `19848` 而失败。修改 `NACOS_PORT` 时必须同步设置
+  `NACOS_GRPC_PORT=NACOS_PORT+1000`；`./dev doctor` 会检查并给出 WARN（该约束声明在 `spec.toml` 的 `port_offsets` 中，非代码硬编码）。
 - 控制台默认账号密码若仍为 `nacos/nacos`，请首次登录后修改。
 
 ## 数据库
@@ -77,7 +81,7 @@
 ## 对象存储
 
 - 官方 `minio/minio` 已下架，改用社区版 `pgsty/silo`（保留官方 entrypoint 与 `MINIO_*` 变量）；
-  与 `rustfs` 二选一，互斥组定义在 `catalog.toml`，同时选中会被 `./dev up` 拒绝。
+  与 `rustfs` 二选一，互斥槽位定义在 `spec.toml` 的 `[slots.s3]`，同时选中会被 `./dev up` 拒绝。
 - `rustfs` 保持 1.0 稳定线（`1.0.7`），Docker Hub tag 不带 `v` 前缀；宿主机默认 19000/19001
   （9000 留给 Portainer）。`.env` 中变量名保持 `RUSTFS_ROOT_USER`/`RUSTFS_ROOT_PASSWORD` 兼容
   既有配置，compose 内映射为镜像已支持的 `RUSTFS_ACCESS_KEY`/`RUSTFS_SECRET_KEY`。
@@ -94,6 +98,6 @@
 - Prometheus 固定 `v3.13.7`（LTS 线）；默认只抓自身，抓取宿主机上的 Spring Boot 应用时使用
   `host.docker.internal:8080`，并确认应用开启
   `management.endpoints.web.exposure.include=prometheus`。
-- 端口被占用时优先在 `.env` 覆盖对应 `*_PORT`（RocketMQ 10911 除外，见上）。
+- 端口被占用时优先在 `.env` 覆盖对应 `*_PORT`（RocketMQ broker 的 10911/10909/10912 固定除外，见上）。
 - 全套 23 个服务 `mem_limit` 合计约 18.75g，远大于常见 Docker VM 内存预算（8 GiB VM 预算约
   7.05g），不要试图一次全起；按 profile/服务分组启动。
