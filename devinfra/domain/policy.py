@@ -6,17 +6,16 @@
 - 构造收窄的 RuleView（目标范围裁剪、失败分片跳过、--force 豁免）。
 
 规则元数据说明：
-- modes：适用模式（doctor / preflight）；service_scope：目标集合口径（全量 / 本次目标 / 仅预检目标）。
+- modes：适用模式（doctor / preflight）；per_target：preflight 是否只看本次目标。
 - requires：规则需要采集的观测分片。其中 Result 型分片（MODEL/SETTINGS/CONTAINERS/RUNTIME）
-  采集失败时引擎跳过该规则；NETWORK/CREDENTIALS 是尽力采集的快照数据，不阻断规则执行。
-- force_waiver_code：非空时该规则可被 --force 跳过，并输出该 INFO 提示码。
+  采集失败时引擎跳过该规则；NETWORK/CREDENTIALS/VOLUMES 是尽力采集的快照数据，不阻断规则执行。
+- force_waiver：非空时该规则可被 --force 跳过，并输出该 INFO Finding。
 引擎统一裁剪出 RuleView（view.targets 已按口径收窄），规则函数内部不写 scope_all 分支。
 """
 
 from __future__ import annotations
 
 from . import policy_rules as _rules
-from .findings import make_finding
 from .models import ComposeModel, Finding, RuntimeInfo, SettingsSnapshot
 from .observation import Observation, Slice
 from .policy_types import (
@@ -26,7 +25,6 @@ from .policy_types import (
     PolicyRequest,
     Rule,
     RuleView,
-    ServiceScope,
 )
 from .values import Severity
 
@@ -38,7 +36,6 @@ __all__ = [
     "PolicyRequest",
     "Rule",
     "RuleView",
-    "ServiceScope",
     "applicable_rules",
     "blocking_findings",
     "evaluate_policy",
@@ -48,6 +45,19 @@ __all__ = [
 
 # ==================== 声明式规则注册表 ====================
 
+_WAIVE_PORT = Finding(
+    code="port.waived",
+    severity=Severity.INFO,
+    title="端口检查",
+    message="已因 --force 跳过端口冲突检查",
+)
+_WAIVE_MEMORY = Finding(
+    code="memory.waived",
+    severity=Severity.INFO,
+    title="内存预算",
+    message="已因 --force 跳过内存预算检查",
+)
+
 RULES: tuple[Rule, ...] = (
     Rule(check=_rules._check_runtime, requires=frozenset({Slice.RUNTIME})),
     # MODEL 已由 invariants/images/ports 等规则统一采集；compose_model 读取 obs.model.error 报告失败原因
@@ -55,7 +65,7 @@ RULES: tuple[Rule, ...] = (
     Rule(check=_rules._check_env_files, modes=DOCTOR_ONLY),
     Rule(
         check=_rules._check_secrets,
-        service_scope=ServiceScope.TARGET,
+        per_target=True,
         requires=frozenset({Slice.SETTINGS}),
     ),
     Rule(check=_rules._check_hosts, requires=frozenset({Slice.SETTINGS})),
@@ -66,12 +76,12 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         check=_rules._check_slots,
-        service_scope=ServiceScope.PREFLIGHT_ONLY,
+        per_target=True,
         requires=frozenset({Slice.CONTAINERS}),
     ),
     Rule(
         check=_rules._check_invariants,
-        service_scope=ServiceScope.TARGET,
+        per_target=True,
         requires=frozenset({Slice.MODEL}),
     ),
     Rule(
@@ -81,30 +91,30 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         check=_rules._check_images,
-        service_scope=ServiceScope.TARGET,
+        per_target=True,
         requires=frozenset({Slice.MODEL}),
     ),
     Rule(
         check=_rules._check_volumes,
-        service_scope=ServiceScope.TARGET,
+        per_target=True,
         requires=frozenset({Slice.MODEL, Slice.VOLUMES}),
     ),
     Rule(
         check=_rules._check_ports,
-        service_scope=ServiceScope.TARGET,
+        per_target=True,
         requires=frozenset({Slice.MODEL, Slice.CONTAINERS, Slice.NETWORK}),
-        force_waiver_code="port.waived",
+        force_waiver=_WAIVE_PORT,
     ),
     Rule(
         check=_rules._check_port_offsets,
-        service_scope=ServiceScope.TARGET,
+        per_target=True,
         requires=frozenset({Slice.MODEL}),
     ),
     Rule(
         check=_rules._check_memory,
-        service_scope=ServiceScope.PREFLIGHT_ONLY,
+        per_target=True,
         requires=frozenset({Slice.MODEL, Slice.RUNTIME, Slice.CONTAINERS}),
-        force_waiver_code="memory.waived",
+        force_waiver=_WAIVE_MEMORY,
     ),
     Rule(
         check=_rules._check_host_resolution,
@@ -136,14 +146,10 @@ def required_slices(
 def _make_view(obs: Observation, req: PolicyRequest, rule: Rule) -> RuleView:
     model = obs.model.value if obs.model.ok else ComposeModel(project="", services={})
     all_names = tuple(sorted(model.services))
-    if rule.service_scope is ServiceScope.ALL:
-        targets = all_names
-    elif rule.service_scope is ServiceScope.TARGET:
-        raw = all_names if req.mode is PolicyMode.DOCTOR else req.services
-        targets = tuple(s for s in raw if s in model.services)
+    if rule.per_target and req.is_preflight:
+        targets = tuple(s for s in req.services if s in model.services)
     else:
-        raw = () if req.mode is PolicyMode.DOCTOR else req.services
-        targets = tuple(s for s in raw if s in model.services)
+        targets = all_names
 
     settings = (
         obs.settings.value
@@ -192,8 +198,8 @@ def evaluate_policy(obs: Observation, req: PolicyRequest) -> list[Finding]:
     """聚合全部适用规则的 Finding（目标范围裁剪、--force 豁免与失败分片跳过统一在引擎层处理）。"""
     findings: list[Finding] = []
     for rule in applicable_rules(req):
-        if rule.force_waiver_code and req.force:
-            findings.append(make_finding(rule.force_waiver_code, Severity.INFO))
+        if rule.force_waiver is not None and req.force:
+            findings.append(rule.force_waiver)
             continue
         if not _required_slices_ok(obs, rule):
             continue

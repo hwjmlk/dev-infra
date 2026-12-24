@@ -12,7 +12,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from ..domain.findings import make_finding
 from ..domain.models import ComposeModel, ContainerInfo, Finding, SettingsSnapshot
 from ..domain.planner import (
     DiagnosisEntry,
@@ -84,11 +83,13 @@ def _verify_preconditions_locked(
         raise PreflightError(
             "执行前配置已变化，已中止",
             [
-                make_finding(
-                    "precondition.changed",
-                    Severity.FAIL,
+                Finding(
+                    code="precondition.changed",
+                    severity=Severity.FAIL,
+                    title="执行前状态守卫",
+                    message="计划基于的观测状态已失效：compose.yaml 或 .env 的内容指纹与观测时不同",
                     subject="files",
-                    context={"reason": "compose.yaml 或 .env 的内容指纹与观测时不同"},
+                    fix="直接重新运行刚才的命令（系统会在新锁内重新观测与预检）",
                 )
             ],
         )
@@ -100,11 +101,13 @@ def _verify_preconditions_locked(
             raise PreflightError(
                 "执行前目标宿主机端口被外部占用，已中止",
                 [
-                    make_finding(
-                        "precondition.changed",
-                        Severity.FAIL,
+                    Finding(
+                        code="precondition.changed",
+                        severity=Severity.FAIL,
+                        title="执行前状态守卫",
+                        message=f"计划基于的观测状态已失效：端口 {', '.join(map(str, busy))} 在预检后被占用",
                         subject="ports",
-                        context={"reason": f"端口 {', '.join(map(str, busy))} 在预检后被占用"},
+                        fix="直接重新运行刚才的命令（系统会在新锁内重新观测与预检）",
                     )
                 ],
             )

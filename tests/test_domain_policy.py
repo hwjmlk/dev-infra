@@ -1,4 +1,4 @@
-"""Domain policy 纯函数测试：Observation Result、声明式规则元数据、scope/waiver 引擎与文案注册表。"""
+"""Domain policy 纯函数测试：Observation Result、声明式规则元数据、scope/waiver 引擎与 Finding 文案。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from functools import lru_cache
 from pathlib import Path
 
 from devinfra.adapters.compose_cli import SubprocessCompose
-from devinfra.domain.findings import FORMATTERS, make_finding
 from devinfra.domain.models import (
     ComposeModel,
     ContainerInfo,
@@ -312,73 +311,58 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn(Slice.CREDENTIALS, pre)  # 凭据探测只在 doctor 规则声明
         self.assertIn(Slice.CREDENTIALS, doc)
 
-    def test_custom_rule_string_code_and_formatter_registry(self) -> None:
+    def test_custom_rule_direct_finding_and_force_waiver(self) -> None:
         import devinfra.domain.policy as pol
 
         original_rules = pol.RULES
+        waiver = Finding(code="custom.waived", severity=Severity.INFO, title="自定义豁免", message="已跳过")
         custom_rule = Rule(
-            check=lambda _v: [make_finding("custom.demo_rule", Severity.WARN, subject="demo-subj")],
+            check=lambda _v: [
+                Finding(
+                    code="custom.demo_rule",
+                    severity=Severity.WARN,
+                    title="自定义标题",
+                    message="自定义消息 demo-subj",
+                    subject="demo-subj",
+                    fix="自定义修复",
+                )
+            ],
             modes=frozenset({PolicyMode.DOCTOR}),
+            force_waiver=waiver,
         )
         try:
             pol.RULES = (*original_rules, custom_rule)
-            FORMATTERS["custom.demo_rule"] = lambda f, _ctx: (
-                "自定义标题",
-                f"自定义消息 {f.subject}",
-                "自定义修复",
-            )
             fs = evaluate_policy(_base_obs(), PolicyRequest(mode=PolicyMode.DOCTOR))
             hit = [f for f in fs if f.code == "custom.demo_rule"]
             self.assertEqual(len(hit), 1)
             self.assertEqual(hit[0].title, "自定义标题")
             self.assertIn("demo-subj", hit[0].message)
             self.assertEqual(hit[0].fix, "自定义修复")
+
+            waived = evaluate_policy(_base_obs(), PolicyRequest(mode=PolicyMode.DOCTOR, force=True))
+            self.assertIn(waiver, waived)
+            self.assertNotIn("custom.demo_rule", {f.code for f in waived})
         finally:
             pol.RULES = original_rules
-            FORMATTERS.pop("custom.demo_rule", None)
-        # 未注册的未知 code 优雅回退，不抛异常
-        fallback = make_finding("unknown.custom", Severity.INFO, subject="sub")
-        self.assertEqual(fallback.title, "unknown.custom")
-        self.assertEqual(fallback.message, "sub")
         self.assertEqual(len(RULES), len(original_rules))
 
 
 class MessageCatalogTests(unittest.TestCase):
-    def test_every_formatter_renders_non_empty_text_with_empty_context(self) -> None:
-        self.assertTrue(FORMATTERS)
-        for code in FORMATTERS:
-            with self.subTest(code=code):
-                f = make_finding(code, Severity.FAIL, subject="demo", context={})
-                self.assertEqual(f.code, code)
-                self.assertTrue(f.title.strip(), f"{code} 缺少 title")
-                self.assertTrue(f.message.strip(), f"{code} 缺少 message")
-                d = f.to_dict()
-                self.assertEqual(set(d), {"code", "severity", "subject", "title", "message", "fix"})
-                json.dumps(d, ensure_ascii=False)
-
-    def test_formatters_tolerate_wrong_typed_context(self) -> None:
-        bad: dict[str, object] = {
-            "min": 3,
-            "version": None,
-            "missing": "not-a-list",
-            "count": "x",
-            "error": 42,
-            "weak": {"a": 1},
-            "items": [1, "x"],
-            "names": None,
-        }
-        for code in FORMATTERS:
-            with self.subTest(code=code):
-                f = make_finding(code, Severity.FAIL, subject="demo", context=bad)
-                self.assertTrue(f.title.strip(), f"{code} 缺少 title")
-                self.assertTrue(f.message.strip(), f"{code} 缺少 message")
-
     def test_findings_embed_rendered_text_without_side_lookup(self) -> None:
         obs = _base_obs()
-        fs = evaluate_policy(obs, PolicyRequest(mode=PolicyMode.DOCTOR))
-        for f in fs:
-            self.assertTrue(f.title.strip(), f"{f.code} 缺少 title")
-            self.assertTrue(f.message.strip(), f"{f.code} 缺少 message")
+        for mode, services in (
+            (PolicyMode.DOCTOR, ()),
+            (PolicyMode.PREFLIGHT, ("mysql", "nacos", "minio", "rustfs")),
+        ):
+            with self.subTest(mode=mode):
+                fs = evaluate_policy(obs, PolicyRequest(mode=mode, services=services))
+                self.assertTrue(fs)
+                for f in fs:
+                    self.assertTrue(f.title.strip(), f"{f.code} 缺少 title")
+                    self.assertTrue(f.message.strip(), f"{f.code} 缺少 message")
+                    d = f.to_dict()
+                    self.assertEqual(set(d), {"code", "severity", "subject", "title", "message", "fix"})
+                    json.dumps(d, ensure_ascii=False)
 
 
 if __name__ == "__main__":

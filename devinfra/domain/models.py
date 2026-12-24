@@ -343,7 +343,7 @@ class RuntimeInfo:
 
 @dataclass(frozen=True)
 class Finding:
-    """策略发现：文案已由 domain/findings.make_finding 填充，to_dict() 即对外 JSON 契约。"""
+    """策略发现：自带完整中英文案，to_dict() 即对外 JSON 契约。"""
 
     code: str
     severity: Severity

@@ -16,14 +16,6 @@ class PolicyMode(StrEnum):
     PREFLIGHT = "preflight"
 
 
-class ServiceScope(StrEnum):
-    ALL = "all"  # 两种模式下 targets 都是全量服务（或规则不使用 targets）
-    TARGET = "target"  # preflight 用 req.services；doctor 用全量服务
-    PREFLIGHT_ONLY = (
-        "preflight_only"  # preflight 用 req.services；doctor 给空集（如互斥/内存合并逻辑）
-    )
-
-
 @dataclass(frozen=True)
 class PolicyRequest:
     mode: PolicyMode
@@ -75,8 +67,8 @@ DOCTOR_ONLY = frozenset({PolicyMode.DOCTOR})
 class Rule:
     check: Callable[[RuleView], list[Finding]]
     modes: frozenset[PolicyMode] = ALL_MODES
-    service_scope: ServiceScope = ServiceScope.ALL
+    per_target: bool = False  # True=preflight 仅看 req.services；doctor 均看全量
     requires: frozenset[Slice] = field(default_factory=frozenset)
-    force_waiver_code: str = ""
+    force_waiver: Finding | None = None  # --force 时的 INFO 提示
 
 
