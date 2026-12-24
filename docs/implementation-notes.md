@@ -27,9 +27,9 @@
   外层 `_transaction` / `rotate_secret` / `doctor --fix-ports` 获取排他锁后，内部只能直接调用
   `ctx.compose.execute(...)`，绝不能再调用会进入 `ctx.lock.lock(...)` 的公共 `lifecycle.up` 或
   `rotate_secret` 自身；只读 doctor 与 dry-run 使用共享锁。
-- **测试重写 `_exec` 拦截不到真实 `execute`**：真实变更执行走 `Popen` 流式 `_run_streamed`（不走只读
-  `config` 用的 `subprocess.run` `_exec`），测试若只覆写 `_exec` 会真的执行 `docker compose`；测试应覆写
-  `_run_streamed` 注入脚本，或使用 `dry_run=True`。
+- **测试重写 `_exec` 拦截不到真实 `execute`**：真实变更执行走 `SubprocessCompose._run_streamed`（`Popen`
+  流式双流读取，不走只读 `config` 用的 `subprocess.run` `_exec`），测试若只覆写 `_exec` 会真的执行
+  `docker compose`；测试应覆写 `_run_streamed` 注入脚本，或使用 `dry_run=True`。
 - **只 `proc.kill()` 杀 Shell 会让超时等待被孤儿孙进程拖满**：`sh -c "...; sleep 5"` 或 Compose 派生子进程
   在 Shell 被杀后仍持有 stdout/stderr 写端，reader 线程收不到 EOF，随后主线程关闭 pipe 会被缓冲锁阻塞数秒。
   `Popen` 使用 `start_new_session=True`，超时时用 `os.killpg(..., SIGKILL)` 杀整个进程组，再 `join` 并关闭管道。
@@ -52,10 +52,13 @@
   SQL 阶段失败直接抛 `rotation_sql_failed`，不做任何回滚，避免把“没改过”的库误当“改过”再操作一次。
 - **`requires` 只约束 Result 型分片**：`MODEL` / `SETTINGS` / `CONTAINERS` / `RUNTIME` 失败时，依赖它们的规则跳过；
   `NETWORK` / `CREDENTIALS` 是尽力采集的快照，不因采集失败阻断规则评估。
-- **`--no-interpolate` 原始配置读取需单飞**：`_raw_config` 用双检锁保证并发调用 `model()` 与 `settings()` 时只起一次
+- **`--no-interpolate` 原始配置读取需单飞**：`_raw_config` 用双检锁保证同轮调用 `model()` 与 `settings()` 时只起一次
   `docker compose config --no-interpolate` 子进程。
-- **透传命令与全局输出选项互斥**：`logs` / `exec` / `compose` 的 `output_flags=False`，`main` 在参数校验后直接拒绝
-  `--output` / `--json` / `--stream`（`UsageError`，退出码 2），避免把 JSON 包装混进子进程原始输出。
+- **顺序观测而非 Future 依赖图**：`collect_observation` 按分片依赖顺序同步采集，不再用线程池 + Future 闭包编排；
+  本机 Compose 子进程耗时短，顺序实现更快也更易排查（仅 `lsof` 不可用时的 socket 端口兜底保留并发）。
+  每轮采集仍通过 `Result[T]` 显式传递 MODEL/SETTINGS/CONTAINERS/RUNTIME 的失败，避免吞成空值。
+- **透传命令与全局输出选项互斥**：`logs` / `exec` / `compose` 的 `CommandSpec(passthrough=True)`，`main` 在参数
+  校验后直接拒绝 `--output` / `--json`（`UsageError`，退出码 2），避免把 JSON 包装混进子进程原始输出。
 - **`.env` 与 `.env.example` 写入均原子替换**：`adapters/env_store.py::_write_atomic` 用同目录 `mkstemp` + `fchmod` +
   `os.replace`，`.env` 权限 0600、`.env.example` 0644，失败时清理临时文件。
 - **`doctor` 的聚合结果归 app 层**：`DoctorOutcome.summary` / `has_fail` / `to_data()` 统一计算 pass/warn/fail/info/total
@@ -66,9 +69,8 @@
 - **容器内密钥只通过环境传递**：`exec_in_container` 的 argv 只写 `-e KEY`（不带值），真实值放进
   `subprocess.run(env=...)`，避免密码出现在进程参数与 `ps` 输出中。
 - **`argparse` 失败也必须遵守输出契约**：`CliArgumentParser.error` 抛 `ArgParseError`，`main` 在解析前
-  预扫描 `--json` / `--output json` / `--stream jsonl`：JSON 模式输出 `usage_error` Envelope，流式模式输出
-  最后一行 `type="result"` 的结果对象，其余向 stderr 打印中文用法错误，退出码均为 2；`help <未知主题>`
-  同样走 `UsageError`，不得泄漏 traceback。
+  预扫描 `--json` / `--output json`：JSON 模式输出 `usage_error` Envelope，其余向 stderr 打印中文用法错误，
+  退出码均为 2；`help <未知主题>` 同样走 `UsageError`，不得泄漏 traceback。
 - **`--auto-fix-ports` 的副作用边界**：`--dry-run` 只计算并展示将修正的端口变量，绝不写 `.env`；真实执行时
   先保存 `.env` 原文，后续重建计划、预检或前置守卫失败都要把 `.env` 原子恢复。缺少 `.env` 时
   `apply_port_fixes` 直接报 `dotenv_missing`，不创建只含端口变量的残缺 `.env`。
@@ -89,10 +91,11 @@
   变化都会在前置守卫中止执行。
 - **脱敏按密钥长度降序替换**：`redact_secrets` 先替换更长的密钥，避免短密钥先命中破坏长密钥匹配；
   不再跳过长度 <4 的密钥。
-- **模块拆分约定**：策略引擎（`domain/policy.py`）与规则实现（`domain/policy_rules.py`）、类型
-  （`domain/policy_types.py`）分离；Finding 文案注册在 `domain/finding_messages.py`；Compose 适配器拆为
-  只读配置读取（`adapters/compose_config.py`）与执行器（`adapters/compose_exec.py`），`SubprocessCompose`
-  仅作门面；CLI 子命令参数先由 `_parse_*` 转成 `cli/options.py` 中的强类型 dataclass 再交给用例层。
+- **模块拆分约定**：策略引擎（`domain/policy.py`）、规则实现与自带中文案（`domain/policy_rules.py`）、
+  类型（`domain/policy_types.py`）分离，不再维护全局文案注册表；Finding 自带完整 `title`/`message`/`fix`，
+  `to_dict()` 即对外 JSON 契约。Compose 适配器拆为只读配置读取（`adapters/compose_config.py`）与计划执行
+  （`adapters/compose_exec.py`），`SubprocessCompose` 是门面并承载 `_run_streamed`；CLI 命令表由
+  `cli/table.py` 声明，命令函数直接消费 `argparse.Namespace`，不设 Options 中间层。
 - **禁止匿名卷的判定口径**：`ServiceModel` 从 `docker compose config` 解析 `mount_targets`
   （命名卷 / bind / tmpfs 的容器目标路径）与 `anonymous_volumes`（短语法 `- /path` 或长语法缺 `source`）；
   `Slice.VOLUMES` 通过 `docker image inspect --format '{{json .Config.Volumes}}'` 批量读取镜像声明的

@@ -189,19 +189,15 @@ class FakeCompose:
         self._settings: SettingsSnapshot = settings or make_settings()
         self.model_error: str = model_error
         self.settings_error: str = ""
-        self.hash_error: str = ""
         self.hashes: dict[str, str] = dict(hashes or {})
         self.executed: list[ExecutionPlan] = []
         self.dry_runs: list[ExecutionPlan] = []
-        self.invalidate_count: int = 0
         self.next_rc: int = 0
         self.fail_once: bool = False
         self.fail_at_index: int = 0
         self.next_timed_out: bool = False
         self.next_stderr: str = "compose boom"
         self.emit_output: str = ""
-        self.daemon_down: bool = False
-        self.simulate_state: bool = True
         self.post_unhealthy: bool = False
         self.lock_ref: FakeLock | None = None
         self.probe_ref: FakeProbe | None = None
@@ -240,10 +236,6 @@ class FakeCompose:
         return self._settings
 
     def config_hashes(self) -> dict[str, str]:
-        if self.daemon_down:
-            raise DaemonError("daemon down")
-        if self.hash_error:
-            raise DevError(self.hash_error)
         return dict(self.hashes)
 
     def execute(
@@ -302,7 +294,7 @@ class FakeCompose:
                         duration_ms=3,
                     )
                 )
-        if self.simulate_state and status == "succeeded":
+        if status == "succeeded":
             self._apply_to_probe(plan)
         self.invalidate_cache()
         return ExecutionReport(status=status, steps=steps, dry_run=False)
@@ -355,7 +347,6 @@ class FakeCompose:
         probe.items = cs
 
     def invalidate_cache(self) -> None:
-        self.invalidate_count += 1
         # 模拟真实 Compose 缓存失效后从 .env 重读密钥（供 rotate-secret / fix-ports 后查询）
         env_file = self.root / ".env"
         if not env_file.is_file():

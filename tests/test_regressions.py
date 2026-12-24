@@ -12,13 +12,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
-from typing import cast
 
 from devinfra.adapters.compose_cli import SubprocessCompose
 from devinfra.adapters.runtime_probe import LocalRuntimeProbe
 from devinfra.app import lifecycle, query, rotation
-from devinfra.app.doctor import run_doctor_outcome
-from devinfra.app.observation import collect_observation
 from devinfra.app.port_links import apply_port_fixes
 from devinfra.cli import main
 from devinfra.domain.models import (

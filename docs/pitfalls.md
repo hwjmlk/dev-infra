@@ -99,5 +99,5 @@
   `host.docker.internal:8080`，并确认应用开启
   `management.endpoints.web.exposure.include=prometheus`。
 - 端口被占用时优先在 `.env` 覆盖对应 `*_PORT`（RocketMQ broker 的 10911/10909/10912 固定除外，见上）。
-- 全套 23 个服务 `mem_limit` 合计约 18.75g，远大于常见 Docker VM 内存预算（8 GiB VM 预算约
+- 全套服务 `mem_limit` 合计约 18.75g，远大于常见 Docker VM 内存预算（8 GiB VM 预算约
   7.05g），不要试图一次全起；按 profile/服务分组启动。

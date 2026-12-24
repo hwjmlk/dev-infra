@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -12,13 +11,11 @@ from ..domain.planner import (
     ExecutionEvent,
     ExecutionPlan,
     ExecutionReport,
-    OutputLine,
     StepFinished,
     StepReport,
     StepStarted,
     compose_base_argv,
 )
-from ..errors import DaemonError, DevError
 from ..ports import CmdResult
 from .compose_config import ComposeConfigReader
 

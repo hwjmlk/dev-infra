@@ -1,6 +1,6 @@
 # dev-infra
 
-macOS 本机的 Docker 中间件开发栈：一条 `./dev` 命令管理 MySQL、Redis、Nacos、Kafka 等 23 个服务。
+macOS 本机的 Docker 中间件开发栈：一条 `./dev` 命令管理 MySQL、Redis、Nacos、Kafka 等全部服务。
 JDK / Maven 等工具链留在本机，容器只跑中间件。**仅用于本机开发，不是生产编排。**
 
 ## 前置条件
@@ -40,7 +40,7 @@ JDK / Maven 等工具链留在本机，容器只跑中间件。**仅用于本机
 | `./dev down [目标...]` | 停止并移除容器（保留数据卷）。不带参数作用于整个项目；`--force` 忽略反向依赖保护 |
 | `./dev stop [目标...]` | 只停止容器，不删除 |
 | `./dev restart <目标...>` | 重启现有容器；`--recreate` 按 `up` 的完整流程重建（含预检与后置验证） |
-| `./dev pull [目标...]` | 拉取镜像（默认全部 23 个服务） |
+| `./dev pull [目标...]` | 拉取镜像（默认全部服务） |
 | `./dev ps` | 查看全部服务状态、端点与配置是否同步 |
 | `./dev urls [目标...]` | 查看访问地址，默认只显示运行中的服务；`--all` 显示全部 |
 | `./dev diff [目标...]` | 对比期望与实际：配置（hash+端口）、镜像 ID、健康状态三维是否漂移 |
@@ -86,7 +86,7 @@ RocketMQ Dashboard 的 `/tmp`）用 `tmpfs` 覆盖，不产生匿名卷。
 `./dev doctor` 与 `./dev up` / `./dev restart --recreate` 预检会检查 compose 匿名挂载以及镜像 `VOLUME` 是否被命名卷或 `tmpfs` 覆盖，未覆盖会直接阻断启动；运行中容器若已挂载匿名卷会给出 WARN。
 
 **互斥槽位与内存**
-`minio` 与 `rustfs` 只能二选一。内存预算为 Docker VM 内存 × 0.9；23 个服务合计约 18.75g，
+`minio` 与 `rustfs` 只能二选一。内存预算为 Docker VM 内存 × 0.9；所有服务合计约 18.75g，
 不要一次全起，按需选择服务或分组。
 
 ## 输出格式与退出码
@@ -126,19 +126,19 @@ RocketMQ Dashboard 的 `/tmp`）用 `tmpfs` 覆盖，不产生匿名卷。
 ## 项目结构
 
 ```text
-compose.yaml      23 个服务的编排定义（镜像、端口、依赖、健康检查、内存上限）
+compose.yaml      编排定义（镜像、端口、依赖、健康检查、内存上限）
 spec.toml         领域清单：变量规则、密钥要求、凭据变量（credential_var）、互斥槽位、端口偏移、endpoints
 .env.example      环境变量模板（由 spec.toml + compose.yaml 生成）
 dev               唯一入口脚本
 devinfra/
-  domain/         纯领域逻辑：规格解析、策略规则、执行计划、diff、Finding 文案
+  domain/         纯领域逻辑：规格解析、策略规则与文案、执行计划、diff
   ports.py        对外的端口接口定义（Protocol）
   adapters/       docker compose / docker 探测 / .env 读写 / 文件锁的具体实现
   app/            用例编排：观测、预检、事务执行、密钥初始化与轮换、查询
   cli/            参数解析、命令表、输出渲染与退出码
 config/           Nginx / Prometheus / RocketMQ 静态配置与模板
 docs/             维护者文档：中间件踩坑与 CLI 实现笔记
-tests/            128 个单元与契约测试
+tests/            单元与契约测试（unittest）
 ```
 
 ## 开发与测试
