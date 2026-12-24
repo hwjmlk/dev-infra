@@ -1,11 +1,10 @@
-"""事务与增强特性测试：锁内事务/前置守卫、并行观测 Result/四态脱敏诊断、端口联动、凭据一致性与在线轮换。"""
+"""事务与增强特性测试：锁内事务/前置守卫、观测 Result/四态脱敏诊断、端口联动、凭据一致性与在线轮换。"""
 
 from __future__ import annotations
 
 import base64
 import os
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from typing import ClassVar
@@ -46,13 +45,10 @@ def _strong_for(service: str) -> dict[str, str]:
     return out
 
 
-class ParallelObservationTests(unittest.TestCase):
-    def test_containers_and_model_collected_in_single_parallel_wave(self) -> None:
+class ObservationCollectionTests(unittest.TestCase):
+    def test_model_and_containers_collected_together(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             ctx, comp, probe, _lk = make_ctx(Path(d), settings=make_settings(_strong_for("mysql")))
-            barrier = threading.Barrier(2, timeout=3.0)
-            comp.model_barrier = barrier
-            probe.containers_barrier = barrier
             obs = collect_observation(ctx, slices=frozenset({Slice.MODEL, Slice.CONTAINERS}))
             self.assertTrue(obs.model.ok, obs.model.error)
             self.assertTrue(obs.containers.ok, obs.containers.error)

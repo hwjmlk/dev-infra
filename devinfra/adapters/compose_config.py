@@ -67,7 +67,7 @@ class ComposeConfigReader:
 
     @property
     def project_name(self) -> str:
-        """项目名快速读取：不触发 compose config 子进程，供容器观测与配置观测真并行。"""
+        """项目名快速读取：不触发 compose config 子进程，容器观测无需等待模型采集。"""
         cached = self._model_cache
         if cached is not None:
             return cached.project
@@ -113,7 +113,7 @@ class ComposeConfigReader:
             with self._raw_lock:
                 if self._raw_json_cache is None:
                     # --no-interpolate 不依赖任何环境值，无需也不应注入派生 env，避免递归；
-                    # 双检锁保证并行观测时 model() 与 settings() 只触发一次该子进程。
+                    # 双检锁保证 model() 与 settings() 共享同一次子进程结果。
                     self._raw_json_cache = self._run_read_json(
                         ["config", "--no-interpolate", "--format", "json"],
                         include_derived=False,

@@ -19,8 +19,8 @@ class CmdResult:
     stderr: str = ""
 
 
-class ComposeReadPort(Protocol):
-    """只读配置与模型访问。"""
+class ComposePort(Protocol):
+    """Compose 门面：配置读取、计划执行与子进程透传。"""
 
     @property
     def project_name(self) -> str: ...
@@ -33,10 +33,6 @@ class ComposeReadPort(Protocol):
 
     def invalidate_cache(self) -> None: ...
 
-
-class ComposeExecPort(Protocol):
-    """变更计划执行。"""
-
     def execute(
         self,
         plan: ExecutionPlan,
@@ -45,19 +41,11 @@ class ComposeExecPort(Protocol):
         on_event: Callable[[ExecutionEvent], None] | None = None,
     ) -> ExecutionReport: ...
 
-
-class ComposeCliPort(Protocol):
-    """子进程透传逃生口。"""
-
     def exec_container(self, service: str, cmd: list[str], *, tty: bool) -> CmdResult: ...
 
     def logs(self, service: str, *, follow: bool, tail: int | None) -> CmdResult: ...
 
     def passthrough(self, args: list[str]) -> CmdResult: ...
-
-
-class ComposePort(ComposeReadPort, ComposeExecPort, ComposeCliPort, Protocol):
-    """应用层使用的 Compose 组合门面（读取/执行/透传按需可拆用子协议）。"""
 
 
 class LockPort(Protocol):
@@ -66,8 +54,8 @@ class LockPort(Protocol):
     def lock(self, command: str, *, shared: bool = False) -> AbstractContextManager[None]: ...
 
 
-class ContainerProbePort(Protocol):
-    """容器与运行时信息探测。"""
+class RuntimeProbePort(Protocol):
+    """宿主机/容器运行态探测与容器内管理操作。"""
 
     def containers(self, project: str) -> list[ContainerInfo]: ...
 
@@ -83,10 +71,6 @@ class ContainerProbePort(Protocol):
 
     def recent_logs(self, container_name: str, tail: int = 30) -> str: ...
 
-
-class NetworkProbePort(Protocol):
-    """宿主机网络监听与端口占用探测。"""
-
     def listeners(self) -> dict[int, tuple[str, str]] | None: ...
 
     def docker_port_owners(self) -> dict[int, str]: ...
@@ -94,10 +78,6 @@ class NetworkProbePort(Protocol):
     def port_in_use(self, port: int) -> bool: ...
 
     def can_resolve(self, host: str) -> bool: ...
-
-
-class ContainerExecPort(Protocol):
-    """容器内命令与凭据验证。"""
 
     def mysql_auth_ok(self, container_name: str, password: str) -> bool | None:
         """True=登录成功，False=认证失败，None=无法完成探测。"""
@@ -118,12 +98,6 @@ class ContainerExecPort(Protocol):
         stdin_text: str = "",
         timeout: float = 30.0,
     ) -> CmdResult: ...
-
-
-class RuntimeProbePort(
-    ContainerProbePort, NetworkProbePort, ContainerExecPort, Protocol
-):
-    """宿主机/容器运行态探测与容器内管理操作的组合门面。"""
 
 
 class EnvStorePort(Protocol):

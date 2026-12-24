@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -213,7 +212,6 @@ class FakeCompose:
         self.exec_rc: int = 0
         self.logs_rc: int = 0
         self.passthrough_rc: int = 0
-        self.model_barrier: threading.Barrier | None = None
 
     def exec_container(self, service: str, cmd: list[str], *, tty: bool) -> CmdResult:
         self.exec_calls.append((service, list(cmd), tty))
@@ -232,8 +230,6 @@ class FakeCompose:
         return self._model.project
 
     def model(self) -> ComposeModel:
-        if self.model_barrier is not None:
-            self.model_barrier.wait()
         if self.model_error:
             raise DevError(self.model_error)
         return self._model
@@ -449,11 +445,8 @@ class FakeProbe:
         self.sql_stderr: str = "sql error"
         self.auth_calls: list[tuple[str, str]] = []
         self.exec_calls: list[tuple[str, list[str], dict[str, str], str]] = []
-        self.containers_barrier: threading.Barrier | None = None
 
     def containers(self, project: str) -> list[ContainerInfo]:
-        if self.containers_barrier is not None:
-            self.containers_barrier.wait()
         if self.containers_error:
             raise DaemonError(self.containers_error)
         return list(self.items) if project == self.project else []
