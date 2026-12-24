@@ -433,6 +433,15 @@ def _volume_ok(_f: Finding, ctx: dict[str, object]) -> tuple[str, str, str]:
     return ("数据卷", f"检查 {_int(ctx, 'count')} 个服务：无匿名卷声明或未覆盖的镜像 VOLUME", "")
 
 
+@_fmt("volume.unknown")
+def _volume_unknown(_f: Finding, ctx: dict[str, object]) -> tuple[str, str, str]:
+    return (
+        "数据卷",
+        f"无法读取镜像声明的 VOLUME，匿名卷检查未完成：{_str(ctx, 'error')}",
+        "确认 Docker daemon 可达后重试 ./dev doctor",
+    )
+
+
 @_fmt("port.internal_dup")
 def _port_internal_dup(_f: Finding, ctx: dict[str, object]) -> tuple[str, str, str]:
     items = _str_dicts(ctx, "items")

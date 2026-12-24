@@ -71,6 +71,10 @@ def _validate_init(ns: argparse.Namespace) -> None:
 def _validate_restart(ns: argparse.Namespace) -> None:
     if not arg_strs(ns, "services"):
         raise UsageError("restart 至少需要指定一个服务或分组")
+    if not arg_bool(ns, "recreate") and (
+        arg_bool(ns, "force") or arg_bool(ns, "auto_fix_ports")
+    ):
+        raise UsageError("--force / --auto-fix-ports 仅能与 --recreate 同时使用")
     _validate_wait_timeout(ns)
 
 

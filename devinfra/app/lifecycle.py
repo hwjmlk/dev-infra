@@ -382,6 +382,8 @@ def restart(
     auto_fix_ports: bool = False,
     on_event: EventCallback | None = None,
 ) -> PlanResult:
+    if not recreate and (force or auto_fix_ports):
+        raise UsageError("--force / --auto-fix-ports 仅能与 --recreate 同时使用")
     return _transaction(
         ctx,
         command_label="restart --recreate" if recreate else "restart",

@@ -88,6 +88,58 @@ class ProbeErrorBoundaryTests(unittest.TestCase):
             with self.assertRaises(DaemonError):
                 query.get_diff(ctx)
 
+    def test_inspect_daemon_failure_is_not_swallowed(self) -> None:
+        probe = LocalRuntimeProbe()
+
+        def fake_run(
+            argv: list[str],
+            timeout: float = 10.0,
+            *,
+            stdin_text: str | None = None,
+            env: dict[str, str] | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            _ = (timeout, stdin_text, env)
+            if argv[:2] == ["docker", "ps"]:
+                return subprocess.CompletedProcess(
+                    args=argv,
+                    returncode=0,
+                    stdout="mysql\trunning\tUp 1m\t127.0.0.1:3306->3306/tcp\tp-mysql-1\tabcdef123456\n",
+                    stderr="",
+                )
+            if argv[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(
+                    args=argv,
+                    returncode=1,
+                    stdout="",
+                    stderr="Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+                )
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        probe._run = fake_run  # type: ignore[method-assign]
+        with self.assertRaises(DaemonError):
+            probe.containers("dev-infra")
+
+    def test_image_inspect_daemon_failure_is_not_swallowed(self) -> None:
+        probe = LocalRuntimeProbe()
+
+        def fake_run(
+            argv: list[str],
+            timeout: float = 10.0,
+            *,
+            stdin_text: str | None = None,
+            env: dict[str, str] | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            _ = (argv, timeout, stdin_text, env)
+            return subprocess.CompletedProcess(
+                args=[], returncode=1, stdout="", stderr="Cannot connect to the Docker daemon"
+            )
+
+        probe._run = fake_run  # type: ignore[method-assign]
+        with self.assertRaises(DaemonError):
+            probe.image_ids(["mysql:8.4.13"])
+        with self.assertRaises(DaemonError):
+            probe.image_volumes(["mysql:8.4.13"])
+
     def test_cli_ps_daemon_error_returns_exit4_json_envelope(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             ctx, _comp, probe, _lock = make_ctx(Path(d), settings=make_settings(_strong_for("mysql")))
@@ -135,6 +187,18 @@ class ArgParseContractTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], "usage_error")
         self.assertEqual(payload["command"], "up")
+
+    def test_restart_rejects_recreate_only_flags_without_recreate(self) -> None:
+        for flag in ("--force", "--auto-fix-ports"):
+            with self.subTest(flag=flag):
+                out, err = StringIO(), StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = main(
+                        ["restart", "mysql", flag],
+                        ctx_factory=lambda _r: self.fail("参数校验应在创建 ctx 前失败"),
+                    )
+                self.assertEqual(rc, 2)
+                self.assertIn("--recreate", err.getvalue())
 
     def test_help_unknown_topic_is_usage_error_not_traceback(self) -> None:
         out, err = StringIO(), StringIO()
@@ -456,6 +520,18 @@ class VolumeGuardTests(unittest.TestCase):
         self.assertIn("volume.anonymous_runtime", codes)
         anon = [f for f in findings if f.code == "volume.anonymous"]
         self.assertIn("/cache", anon[0].message)
+
+    def test_volume_probe_failure_warns_instead_of_passing(self) -> None:
+        model = make_model(["mysql"])
+        obs = make_observation(
+            model=model,
+            settings=make_settings(_strong_for("mysql")),
+            image_volumes_error="docker image inspect failed: daemon unavailable",
+        )
+        findings = evaluate_policy(obs, PolicyRequest(mode=PolicyMode.DOCTOR))
+        codes = {f.code for f in findings}
+        self.assertIn("volume.unknown", codes)
+        self.assertNotIn("volume.ok", codes)
 
     def test_parse_image_volumes_handles_null_and_invalid(self) -> None:
         from devinfra.adapters.runtime_probe import parse_image_volumes

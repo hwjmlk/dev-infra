@@ -174,6 +174,7 @@ def _make_view(obs: Observation, req: PolicyRequest, rule: Rule) -> RuleView:
         credential_checks=obs.credential_checks,
         files=obs.files,
         image_volumes=obs.image_volumes,
+        image_volumes_error=obs.image_volumes_error,
     )
 
 

@@ -221,6 +221,7 @@ def _collect_once(ctx: AppContext, wanted: frozenset[Slice]) -> Observation:
     net_res = NetworkSnapshot()
     credential_checks: dict[str, bool] = {}
     image_volumes: dict[str, tuple[str, ...]] = {}
+    image_volumes_error = ""
 
     worker_count = max(8, len(wanted) + 2)
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="dev-observe") as pool:
@@ -307,6 +308,7 @@ def _collect_once(ctx: AppContext, wanted: frozenset[Slice]) -> Observation:
         if f_volumes is not None:
             vr = f_volumes.result()
             image_volumes = vr.value if vr.ok else {}
+            image_volumes_error = "" if vr.ok else vr.error
 
     return Observation(
         spec=ctx.spec,
@@ -318,4 +320,5 @@ def _collect_once(ctx: AppContext, wanted: frozenset[Slice]) -> Observation:
         credential_checks=credential_checks,
         files=_files_meta(ctx),
         image_volumes=image_volumes,
+        image_volumes_error=image_volumes_error,
     )

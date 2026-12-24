@@ -64,26 +64,28 @@ def parse_image_volumes(raw: str) -> tuple[str, ...]:
 def classify_mysql_auth(rc: int, stderr: str) -> bool | None:
     """分类 mysql 客户端鉴权结果（注意：mysqladmin ping 对错误密码也返回 0，绝不可用于验密）。
 
-    True=鉴权查询成功；False=明确的认证拒绝（ERROR 1045 / Access denied）或其它执行失败；
-    None=容器未运行、daemon 不可达或服务尚未监听等无法判断凭据对错的情况。
+    True=鉴权查询成功；False=明确的认证拒绝（ERROR 1045 / Access denied）；
+    None=容器未运行、daemon 不可达、连接异常等无法判断凭据对错的情况。
     """
     if rc == 0:
         return True
     err = stderr.lower()
-    if (
-        "no such container" in err
-        or "is not running" in err
-        or "cannot connect to the docker daemon" in err
-    ):
-        return None
-    if (
-        "can't connect to mysql server" in err
-        or "lost connection" in err
-        or "command timeout" in err
-        or "命令超时" in err
-    ):
-        return None
-    return False
+    if "error 1045" in err or "access denied" in err:
+        return False
+    return None
+
+
+def _is_daemon_unavailable(stderr: str) -> bool:
+    err = stderr.lower()
+    return any(
+        hint in err
+        for hint in (
+            "cannot connect to the docker daemon",
+            "is the docker daemon running",
+            "docker daemon is not running",
+            "permission denied while trying to connect",
+        )
+    )
 
 
 class LocalRuntimeProbe:
@@ -175,6 +177,8 @@ class LocalRuntimeProbe:
             return {}
         proc = self._run(["docker", "inspect", *short_ids], timeout=20.0)
         if proc.returncode != 0:
+            if _is_daemon_unavailable(proc.stderr):
+                raise DaemonError("docker inspect 失败：" + proc.stderr.strip())
             return {}
         try:
             data = cast("object", json.loads(proc.stdout))
@@ -224,12 +228,16 @@ class LocalRuntimeProbe:
         uniq = list(dict.fromkeys(refs))
         proc = self._run(["docker", "image", "inspect", *uniq, "--format", "{{.Id}}"], timeout=20.0)
         if proc.returncode != 0:
+            if _is_daemon_unavailable(proc.stderr):
+                raise DaemonError("docker image inspect 失败：" + proc.stderr.strip())
             # 个别镜像未 pull 时批量命令失败：逐个回退，成功的保留
             out_single: dict[str, str] = {}
             for ref in uniq:
                 p = self._run(
                     ["docker", "image", "inspect", ref, "--format", "{{.Id}}"], timeout=10.0
                 )
+                if p.returncode != 0 and _is_daemon_unavailable(p.stderr):
+                    raise DaemonError("docker image inspect 失败：" + p.stderr.strip())
                 if p.returncode == 0:
                     out_single[ref] = p.stdout.strip()
             return out_single
@@ -249,6 +257,8 @@ class LocalRuntimeProbe:
             timeout=20.0,
         )
         if proc.returncode != 0:
+            if _is_daemon_unavailable(proc.stderr):
+                raise DaemonError("docker image inspect 失败：" + proc.stderr.strip())
             # 个别镜像未 pull 时批量命令失败：逐个回退，成功的保留
             out_single: dict[str, tuple[str, ...]] = {}
             for ref in uniq:
@@ -263,6 +273,8 @@ class LocalRuntimeProbe:
                     ],
                     timeout=10.0,
                 )
+                if p.returncode != 0 and _is_daemon_unavailable(p.stderr):
+                    raise DaemonError("docker image inspect 失败：" + p.stderr.strip())
                 if p.returncode == 0:
                     out_single[ref] = parse_image_volumes(p.stdout.strip())
             return out_single

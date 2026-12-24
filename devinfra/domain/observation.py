@@ -84,3 +84,4 @@ class Observation:
     credential_checks: dict[str, bool] = field(default_factory=dict)
     files: FileEnvMeta = field(default_factory=FileEnvMeta)
     image_volumes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    image_volumes_error: str = ""

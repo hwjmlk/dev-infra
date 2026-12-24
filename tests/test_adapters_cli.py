@@ -575,6 +575,8 @@ class RuntimeProbeParseTests(unittest.TestCase):
         self.assertIs(
             classify_mysql_auth(1, "ERROR 2003 (HY000): Can't connect to MySQL server"), None
         )
+        self.assertIs(classify_mysql_auth(1, "unexpected client failure"), None)
+        self.assertIs(classify_mysql_auth(1, "Error response from daemon: No such container: x"), None)
 
     def test_parse_port_map_and_lsof(self) -> None:
         pm = parse_port_map("0.0.0.0:3306->3306/tcp, :::3306->3306/tcp, 127.0.0.1:9000->9000/tcp")

@@ -430,6 +430,14 @@ def _check_images(v: RuleView) -> list[Finding]:
 
 def _check_volumes(v: RuleView) -> list[Finding]:
     """避免匿名卷：拦截 compose 显式匿名挂载、镜像 VOLUME 未被命名卷/tmpfs 覆盖，并提示运行中匿名卷。"""
+    if v.image_volumes_error:
+        return [
+            make_finding(
+                "volume.unknown",
+                Severity.WARN,
+                context={"error": v.image_volumes_error},
+            )
+        ]
     out: list[Finding] = []
     for name in v.targets:
         svc = v.model.services[name]

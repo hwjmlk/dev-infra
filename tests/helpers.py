@@ -148,6 +148,7 @@ def make_observation(
     credential_checks: dict[str, bool] | None = None,
     files: FileEnvMeta | None = None,
     image_volumes: dict[str, tuple[str, ...]] | None = None,
+    image_volumes_error: str = "",
 ) -> Observation:
     sp = spec or repo_spec()
     m = model or make_model()
@@ -163,6 +164,7 @@ def make_observation(
         network=network or NetworkSnapshot(listeners={}, resolvable_hosts={}),
         credential_checks=dict(credential_checks or {}),
         image_volumes=dict(image_volumes or {}),
+        image_volumes_error=image_volumes_error,
         files=files
         or FileEnvMeta(
             dotenv_exists=True,

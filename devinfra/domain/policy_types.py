@@ -51,6 +51,7 @@ class RuleView:
     credential_checks: dict[str, bool]
     files: FileEnvMeta
     image_volumes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    image_volumes_error: str = ""
 
     @property
     def running_services(self) -> list[str]:
