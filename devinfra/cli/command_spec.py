@@ -40,7 +40,7 @@ ConfigureFn = Callable[[argparse.ArgumentParser], None]
 class CommandSpec:
     name: str
     help: str
-    configure: ConfigureFn
+    configure: ConfigureFn | None
     run: RunFn
     validate: ValidateFn | None = None
     passthrough: bool = False

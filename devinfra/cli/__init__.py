@@ -1,4 +1,4 @@
-"""CLI 入口与命令分发：按 COMMANDS 表分发，统一 JSON Envelope、NDJSON 事件流与语义化退出码。
+"""CLI 入口与命令分发：按 COMMANDS 表分发，统一 JSON Envelope 与语义化退出码。
 
 输出契约：
 - `--output json` / `--json`：stdout 恒为单个合法 JSON Envelope（成功与失败一致）。

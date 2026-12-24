@@ -118,9 +118,7 @@ def get_urls(
     settings = ctx.compose.settings()
     host = resolve_host(settings)
 
-    running_map = {
-        c.service: c for c in ctx.probe.containers(model.project) if c.running
-    }
+    running_map = {c.service: c for c in ctx.probe.containers(model.project) if c.running}
     if not show_all:
         names = [n for n in names if n in running_map]
 

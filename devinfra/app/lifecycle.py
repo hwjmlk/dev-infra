@@ -65,11 +65,13 @@ def _model_or_error(ctx: AppContext) -> ComposeModel:
         ) from None
 
 
-def _run_preflight_locked(ctx: AppContext, services: tuple[str, ...], force: bool) -> list[Finding]:
+def _preflight_or_raise(ctx: AppContext, services: tuple[str, ...], force: bool) -> None:
     """必须在已持有 ctx.lock 的前提下调用（复用锁内已读取的 compose 模型缓存）。"""
     req = PolicyRequest(mode=PolicyMode.PREFLIGHT, services=services, force=force)
     obs = collect_observation(ctx, req, fresh=False)
-    return blocking_findings(evaluate_policy(obs, req))
+    blocking = blocking_findings(evaluate_policy(obs, req))
+    if blocking:
+        raise PreflightError("启动前检查未通过", blocking)
 
 
 def _verify_preconditions_locked(
@@ -227,9 +229,7 @@ def _transaction(
     """在锁内执行完整变更事务；builder(model, 锁内实时 running) -> ExecutionPlan。"""
     with ctx.lock.lock(command_label, shared=dry_run):
         model = _model_or_error(ctx)
-        running = [
-            c.service for c in ctx.probe.containers(model.project) if c.running
-        ]
+        running = [c.service for c in ctx.probe.containers(model.project) if c.running]
 
         def build(current_model: ComposeModel) -> ExecutionPlan:
             try:
@@ -241,9 +241,7 @@ def _transaction(
         digest = files_fingerprint(ctx.root, ctx.env_store)
         fixed: tuple[PortLinkFix, ...] = ()
         if preflight:
-            blocking = _run_preflight_locked(ctx, plan.services, force)
-            if blocking:
-                raise PreflightError("启动前检查未通过", blocking)
+            _preflight_or_raise(ctx, plan.services, force)
 
         if auto_fix_ports:
             fixes = compute_port_fixes(model, ctx.spec)
@@ -257,18 +255,14 @@ def _transaction(
                     plan = build(model)
                     digest = files_fingerprint(ctx.root, ctx.env_store)
                     if preflight:
-                        blocking = _run_preflight_locked(ctx, plan.services, force)
-                        if blocking:
-                            raise PreflightError("启动前检查未通过", blocking)
+                        _preflight_or_raise(ctx, plan.services, force)
                 except BaseException:
                     _restore_env(ctx, raw_before)
                     raise
 
         host_ports: tuple[int, ...] = ()
         if preflight and not force and not dry_run:
-            host_ports = tuple(
-                p.host_port for s in plan.services for p in model.services[s].ports
-            )
+            host_ports = tuple(p.host_port for s in plan.services for p in model.services[s].ports)
         settings_snapshot = _safe_settings(ctx)
         _verify_preconditions_locked(ctx, model.project, digest, host_ports)
         report = ctx.compose.execute(plan, dry_run=dry_run, on_event=on_event)

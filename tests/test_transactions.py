@@ -48,7 +48,7 @@ def _strong_for(service: str) -> dict[str, str]:
 class ObservationCollectionTests(unittest.TestCase):
     def test_model_and_containers_collected_together(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            ctx, comp, probe, _lk = make_ctx(Path(d), settings=make_settings(_strong_for("mysql")))
+            ctx, *_ = make_ctx(Path(d), settings=make_settings(_strong_for("mysql")))
             obs = collect_observation(ctx, slices=frozenset({Slice.MODEL, Slice.CONTAINERS}))
             self.assertTrue(obs.model.ok, obs.model.error)
             self.assertTrue(obs.containers.ok, obs.containers.error)
@@ -69,6 +69,15 @@ class ObservationCollectionTests(unittest.TestCase):
             codes = [f.code for f in evaluate_policy(obs2, req)]
             self.assertNotIn("port.ok", codes)
             self.assertNotIn("port.external_busy", codes)
+
+    def test_credential_probe_failure_degrades_to_empty_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            ctx, *_ = make_ctx(Path(d), settings=make_settings(_strong_for("mysql")))
+            with patch(
+                "devinfra.app.observation._probe_credentials", side_effect=OSError("probe crashed")
+            ):
+                obs = collect_observation(ctx, slices=frozenset({Slice.CREDENTIALS}))
+            self.assertEqual(obs.credential_checks, {})
 
     def test_files_fingerprint_tracks_env_and_compose_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as d:

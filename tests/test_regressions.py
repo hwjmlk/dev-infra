@@ -25,10 +25,11 @@ from devinfra.domain.models import (
     PortVarSpec,
     ServiceModel,
 )
+from devinfra.domain.planner import ExecutionPlan
 from devinfra.domain.policy import PolicyMode, PolicyRequest, evaluate_policy
 from devinfra.domain.specs import SpecSchemaError, load_spec, parse_spec
 from devinfra.domain.values import Severity
-from devinfra.errors import DaemonError, DevError, PreflightError
+from devinfra.errors import ComposeExecError, DaemonError, DevError, PreflightError
 from tests.helpers import make_ctx, make_model, make_observation, make_settings, repo_spec
 
 
@@ -57,7 +58,9 @@ class ProbeErrorBoundaryTests(unittest.TestCase):
             env: dict[str, str] | None = None,
         ) -> subprocess.CompletedProcess[str]:
             _ = (argv, timeout, stdin_text, env)
-            return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="daemon down")
+            return subprocess.CompletedProcess(
+                args=[], returncode=1, stdout="", stderr="daemon down"
+            )
 
         probe._run = fake_run  # type: ignore[method-assign]
         with self.assertRaises(DaemonError):
@@ -76,7 +79,9 @@ class ProbeErrorBoundaryTests(unittest.TestCase):
 
     def test_query_commands_surface_daemon_error_instead_of_absent(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            ctx, _comp, probe, _lock = make_ctx(Path(d), settings=make_settings(_strong_for("mysql")))
+            ctx, _comp, probe, _lock = make_ctx(
+                Path(d), settings=make_settings(_strong_for("mysql"))
+            )
             probe.containers_error = "docker ps failed: daemon unreachable"
             with self.assertRaises(DaemonError):
                 query.get_ps(ctx)
@@ -139,7 +144,9 @@ class ProbeErrorBoundaryTests(unittest.TestCase):
 
     def test_cli_ps_daemon_error_returns_exit4_json_envelope(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            ctx, _comp, probe, _lock = make_ctx(Path(d), settings=make_settings(_strong_for("mysql")))
+            ctx, _comp, probe, _lock = make_ctx(
+                Path(d), settings=make_settings(_strong_for("mysql"))
+            )
             probe.containers_error = "docker ps failed: daemon unreachable"
             out, err = StringIO(), StringIO()
             with redirect_stdout(out), redirect_stderr(err):
@@ -154,7 +161,9 @@ class ArgParseContractTests(unittest.TestCase):
     def test_argparse_error_with_json_flag_emits_envelope(self) -> None:
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            rc = main(["--json", "up", "--not-a-flag"], ctx_factory=lambda _r: self.fail("不应创建 ctx"))
+            rc = main(
+                ["--json", "up", "--not-a-flag"], ctx_factory=lambda _r: self.fail("不应创建 ctx")
+            )
         self.assertEqual(rc, 2)
         payload = json.loads(out.getvalue())
         self.assertFalse(payload["ok"])
@@ -165,7 +174,10 @@ class ArgParseContractTests(unittest.TestCase):
     def test_argparse_error_with_output_json_after_subcommand(self) -> None:
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            rc = main(["up", "--output", "json", "--not-a-flag"], ctx_factory=lambda _r: self.fail("no ctx"))
+            rc = main(
+                ["up", "--output", "json", "--not-a-flag"],
+                ctx_factory=lambda _r: self.fail("no ctx"),
+            )
         self.assertEqual(rc, 2)
         self.assertEqual(json.loads(out.getvalue())["error"]["code"], "usage_error")
 
@@ -260,14 +272,16 @@ class PortVarMatchingTests(unittest.TestCase):
         model = ComposeModel(
             project="p",
             services=services,
-            port_vars=(PortVarSpec(var="A_PORT", service="a", container_port=9000, default_port=19000),),
+            port_vars=(
+                PortVarSpec(var="A_PORT", service="a", container_port=9000, default_port=19000),
+            ),
         )
         self.assertIsNotNone(model.port_var_for("a", 9000))
         self.assertIsNone(model.port_var_for("b", 9000))
 
 
 class AutoFixPortsTests(unittest.TestCase):
-    def _mismatched_nacos_ctx(self, root: Path) -> tuple[object, ComposeModel]:
+    def _mismatched_nacos_ctx(self) -> tuple[ComposeModel, ComposeModel]:
         base = make_model(["nacos"])
         svc = base.services["nacos"]
         new_svc = replace(
@@ -284,7 +298,7 @@ class AutoFixPortsTests(unittest.TestCase):
 
     def test_apply_port_fixes_refuses_without_dotenv(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            model, _ = self._mismatched_nacos_ctx(Path(d))
+            model, _ = self._mismatched_nacos_ctx()
             ctx, *_ = make_ctx(
                 Path(d),
                 model=model,
@@ -298,7 +312,7 @@ class AutoFixPortsTests(unittest.TestCase):
 
     def test_up_dry_run_previews_auto_fixed_ports_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            model, _ = self._mismatched_nacos_ctx(Path(d))
+            model, _ = self._mismatched_nacos_ctx()
             ctx, _comp, _probe, _lock = make_ctx(
                 Path(d), model=model, settings=make_settings(_strong_for("nacos"))
             )
@@ -318,19 +332,18 @@ class PostcheckAndRotationTests(unittest.TestCase):
             # 模拟 up 后容器仍处于 starting 健康态
             original_apply = comp._apply_to_probe
 
-            def apply_starting(plan: object) -> None:
-                original_apply(plan)  # type: ignore[arg-type]
+            def apply_starting(plan: ExecutionPlan) -> None:
+                original_apply(plan)
                 probe.items = [
                     replace(c, status="Up (health: starting)") if c.service == "mysql" else c
                     for c in probe.items
                 ]
 
             comp._apply_to_probe = apply_starting  # type: ignore[method-assign]
-            with self.assertRaises(DevError) as cm:
+            with self.assertRaises(ComposeExecError) as cm:
                 lifecycle.up(ctx, ["mysql"])
-            self.assertEqual(getattr(cm.exception, "code", ""), "compose_exec_failed")
-            report = getattr(cm.exception, "report", None)
-            self.assertIsNotNone(report)
+            report = cm.exception.report
+            assert report is not None
             self.assertTrue(any("starting" in d.issue for d in report.diagnosis))
 
     def test_rotation_preflight_blocks_before_sql_and_env_change(self) -> None:
@@ -363,7 +376,7 @@ class PostcheckAndRotationTests(unittest.TestCase):
 
 class SpecValidationTests(unittest.TestCase):
     def test_uri_endpoint_requires_scheme(self) -> None:
-        raw = {
+        raw: dict[str, object] = {
             "services": {
                 "mysql": {
                     "endpoints": [{"kind": "uri", "container_port": 3306}],
@@ -374,7 +387,7 @@ class SpecValidationTests(unittest.TestCase):
             parse_spec(raw)
 
     def test_credential_var_must_be_in_required_secrets(self) -> None:
-        raw = {
+        raw: dict[str, object] = {
             "vars": {"P": {"kind": "secret"}},
             "services": {
                 "mysql": {"required_secrets": [], "credential_var": "P"},
@@ -417,16 +430,6 @@ class RealModelTests(unittest.TestCase):
 
 
 class VolumeGuardTests(unittest.TestCase):
-    def _service(self, **kwargs: object) -> ServiceModel:
-        base: dict[str, object] = {
-            "name": "mysql",
-            "image": "mysql:8.4.13",
-            "memory": 1024,
-            "ports": (PortBinding(container_port=3306, host_port=3306),),
-        }
-        base.update(kwargs)
-        return ServiceModel(**base)  # type: ignore[arg-type]
-
     def test_model_parses_anonymous_and_covered_mounts(self) -> None:
         from devinfra.domain.models import build_compose_model
 
@@ -461,7 +464,9 @@ class VolumeGuardTests(unittest.TestCase):
             settings=make_settings(_strong_for("mysql")),
             image_volumes={"mysql:8.4.13": ("/var/lib/mysql",)},
         )
-        findings = evaluate_policy(obs, PolicyRequest(mode=PolicyMode.PREFLIGHT, services=("mysql",)))
+        findings = evaluate_policy(
+            obs, PolicyRequest(mode=PolicyMode.PREFLIGHT, services=("mysql",))
+        )
         hits = [f for f in findings if f.code == "volume.anonymous"]
         self.assertEqual(len(hits), 1)
         self.assertIn("/var/lib/mysql", hits[0].message)
@@ -478,7 +483,9 @@ class VolumeGuardTests(unittest.TestCase):
             settings=make_settings(_strong_for("mysql")),
             image_volumes={"mysql:8.4.13": ("/var/lib/mysql",)},
         )
-        findings = evaluate_policy(obs, PolicyRequest(mode=PolicyMode.PREFLIGHT, services=("mysql",)))
+        findings = evaluate_policy(
+            obs, PolicyRequest(mode=PolicyMode.PREFLIGHT, services=("mysql",))
+        )
         self.assertIn("volume.ok", {f.code for f in findings})
         self.assertNotIn("volume.anonymous", {f.code for f in findings})
 
@@ -560,7 +567,9 @@ class VolumeGuardTests(unittest.TestCase):
                 )
             ref = argv[3]
             if ref == "missing:1":
-                return subprocess.CompletedProcess(args=argv, returncode=1, stdout="", stderr="no such image")
+                return subprocess.CompletedProcess(
+                    args=argv, returncode=1, stdout="", stderr="no such image"
+                )
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout="null\n", stderr="")
 
         probe._run = fake_run  # type: ignore[method-assign]
@@ -568,6 +577,7 @@ class VolumeGuardTests(unittest.TestCase):
         self.assertEqual(got, {"a:1": ("/data",), "b:1": ()})
 
         calls.clear()
+
         # 批量失败时逐个回退，未 pull 的镜像被省略
         def fake_batch_fail(
             argv: list[str],
@@ -579,9 +589,13 @@ class VolumeGuardTests(unittest.TestCase):
             _ = (timeout, stdin_text, env)
             calls.append(list(argv))
             if "missing:1" in argv:
-                return subprocess.CompletedProcess(args=argv, returncode=1, stdout="", stderr="no such image")
+                return subprocess.CompletedProcess(
+                    args=argv, returncode=1, stdout="", stderr="no such image"
+                )
             if len(argv) > 6:
-                return subprocess.CompletedProcess(args=argv, returncode=1, stdout="", stderr="no such image")
+                return subprocess.CompletedProcess(
+                    args=argv, returncode=1, stdout="", stderr="no such image"
+                )
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout="null\n", stderr="")
 
         probe._run = fake_batch_fail  # type: ignore[method-assign]
@@ -592,7 +606,9 @@ class VolumeGuardTests(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         spec = load_spec(root / "spec.toml")
         model = SubprocessCompose(root, spec).model()
-        offenders = {n: s.anonymous_volumes for n, s in model.services.items() if s.anonymous_volumes}
+        offenders = {
+            n: s.anonymous_volumes for n, s in model.services.items() if s.anonymous_volumes
+        }
         self.assertEqual(offenders, {})
 
 

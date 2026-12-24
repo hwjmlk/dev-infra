@@ -1,4 +1,4 @@
-"""声明式规则注册表与统一策略引擎（纯函数，零 IO、零中文文案）。
+"""声明式规则注册表与统一策略引擎（纯函数，零 IO）。
 
 规则实现位于 policy_rules.py，类型定义位于 policy_types.py；本模块负责：
 - 规则注册表 RULES 与适用规则筛选；
@@ -59,70 +59,70 @@ _WAIVE_MEMORY = Finding(
 )
 
 RULES: tuple[Rule, ...] = (
-    Rule(check=_rules._check_runtime, requires=frozenset({Slice.RUNTIME})),
+    Rule(check=_rules.check_runtime, requires=frozenset({Slice.RUNTIME})),
     # MODEL 已由 invariants/images/ports 等规则统一采集；compose_model 读取 obs.model.error 报告失败原因
-    Rule(check=_rules._check_compose_model),
-    Rule(check=_rules._check_env_files, modes=DOCTOR_ONLY),
+    Rule(check=_rules.check_compose_model),
+    Rule(check=_rules.check_env_files, modes=DOCTOR_ONLY),
     Rule(
-        check=_rules._check_secrets,
+        check=_rules.check_secrets,
         per_target=True,
         requires=frozenset({Slice.SETTINGS}),
     ),
-    Rule(check=_rules._check_hosts, requires=frozenset({Slice.SETTINGS})),
+    Rule(check=_rules.check_hosts, requires=frozenset({Slice.SETTINGS})),
     Rule(
-        check=_rules._check_dotenv_hygiene,
+        check=_rules.check_dotenv_hygiene,
         modes=DOCTOR_ONLY,
         requires=frozenset({Slice.SETTINGS}),
     ),
     Rule(
-        check=_rules._check_slots,
+        check=_rules.check_slots,
         per_target=True,
         requires=frozenset({Slice.CONTAINERS}),
     ),
     Rule(
-        check=_rules._check_invariants,
+        check=_rules.check_invariants,
         per_target=True,
         requires=frozenset({Slice.MODEL}),
     ),
     Rule(
-        check=_rules._check_spec_integrity,
+        check=_rules.check_spec_integrity,
         modes=DOCTOR_ONLY,
         requires=frozenset({Slice.MODEL}),
     ),
     Rule(
-        check=_rules._check_images,
+        check=_rules.check_images,
         per_target=True,
         requires=frozenset({Slice.MODEL}),
     ),
     Rule(
-        check=_rules._check_volumes,
+        check=_rules.check_volumes,
         per_target=True,
         requires=frozenset({Slice.MODEL, Slice.VOLUMES}),
     ),
     Rule(
-        check=_rules._check_ports,
+        check=_rules.check_ports,
         per_target=True,
         requires=frozenset({Slice.MODEL, Slice.CONTAINERS, Slice.NETWORK}),
         force_waiver=_WAIVE_PORT,
     ),
     Rule(
-        check=_rules._check_port_offsets,
+        check=_rules.check_port_offsets,
         per_target=True,
         requires=frozenset({Slice.MODEL}),
     ),
     Rule(
-        check=_rules._check_memory,
+        check=_rules.check_memory,
         per_target=True,
         requires=frozenset({Slice.MODEL, Slice.RUNTIME, Slice.CONTAINERS}),
         force_waiver=_WAIVE_MEMORY,
     ),
     Rule(
-        check=_rules._check_host_resolution,
+        check=_rules.check_host_resolution,
         modes=DOCTOR_ONLY,
         requires=frozenset({Slice.SETTINGS, Slice.CONTAINERS, Slice.NETWORK}),
     ),
     Rule(
-        check=_rules._check_credentials,
+        check=_rules.check_credentials,
         modes=DOCTOR_ONLY,
         requires=frozenset({Slice.CREDENTIALS, Slice.CONTAINERS, Slice.SETTINGS}),
     ),

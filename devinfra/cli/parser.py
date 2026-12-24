@@ -64,7 +64,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="<command>")
     for spec in COMMANDS:
         p = sub.add_parser(spec.name, help=spec.help)
-        spec.configure(p)
+        if spec.configure is not None:
+            spec.configure(p)
         if not spec.passthrough:
             add_output_flags(p)
     p = sub.add_parser("help", help="显示帮助")

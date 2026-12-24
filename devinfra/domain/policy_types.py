@@ -70,5 +70,3 @@ class Rule:
     per_target: bool = False  # True=preflight 仅看 req.services；doctor 均看全量
     requires: frozenset[Slice] = field(default_factory=frozenset)
     force_waiver: Finding | None = None  # --force 时的 INFO 提示
-
-

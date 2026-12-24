@@ -50,11 +50,6 @@ def to_json(data: object) -> str:
     return json.dumps(jsonable(data), ensure_ascii=False, indent=2)
 
 
-def to_json_compact(data: object) -> str:
-    """单行紧凑 JSON（NDJSON 事件流与结果行共用）。"""
-    return json.dumps(jsonable(data), ensure_ascii=False, separators=(",", ":"))
-
-
 def render_finding(f: Finding) -> str:
     msg_lines = f.message.splitlines() or [""]
     lines = [f"[{f.severity.value}] {f.title}: {msg_lines[0]}"]
@@ -106,8 +101,7 @@ def plan_summary(name: str, res: PlanResult) -> str:
         lines.extend("  $ " + shlex.join(s.argv) for s in res.report.steps)
         if res.auto_fixed_ports:
             lines.append(
-                "  说明：实际执行会先自动修正联动端口变量："
-                + ", ".join(res.auto_fixed_ports)
+                "  说明：实际执行会先自动修正联动端口变量：" + ", ".join(res.auto_fixed_ports)
             )
         return "\n".join(lines)
 

@@ -31,9 +31,7 @@ class CredentialRotator(Protocol):
 
     var_name: str
 
-    def auth_ok(
-        self, ctx: AppContext, container_name: str, password: str
-    ) -> bool | None: ...
+    def auth_ok(self, ctx: AppContext, container_name: str, password: str) -> bool | None: ...
 
     def change_password(
         self,
@@ -68,7 +66,7 @@ def _mysql_alter_sql(new_pw: str) -> str:
 
 
 class _MysqlRotator:
-    var_name = "MYSQL_ROOT_PASSWORD"
+    var_name: str = "MYSQL_ROOT_PASSWORD"
 
     def auth_ok(self, ctx: AppContext, container_name: str, password: str) -> bool | None:
         return ctx.probe.credential_auth_ok("mysql", container_name, password)

@@ -83,9 +83,7 @@ class RuntimeProbePort(Protocol):
         """True=登录成功，False=认证失败，None=无法完成探测。"""
         ...
 
-    def credential_auth_ok(
-        self, service: str, container_name: str, password: str
-    ) -> bool | None:
+    def credential_auth_ok(self, service: str, container_name: str, password: str) -> bool | None:
         """按服务类型验证凭据；未知服务返回 None。"""
         ...
 

@@ -266,7 +266,9 @@ class CommandCliTests(unittest.TestCase):
     def test_stream_flag_is_rejected_as_usage_error(self) -> None:
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            rc = main(["up", "mysql", "--stream", "jsonl"], ctx_factory=lambda _r: self.fail("no ctx"))
+            rc = main(
+                ["up", "mysql", "--stream", "jsonl"], ctx_factory=lambda _r: self.fail("no ctx")
+            )
         self.assertEqual(rc, 2)
         self.assertIn("--stream", err.getvalue())
 

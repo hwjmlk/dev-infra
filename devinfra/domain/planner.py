@@ -171,9 +171,7 @@ def build_teardown_plan(
         if mode == "down":
             step = Step(action="down", argv=base + ["down", "--remove-orphans"], timeout=120.0)
         else:
-            step = Step(
-                action=stop_step.action, argv=stop_step.argv, timeout=stop_step.timeout, services=()
-            )
+            step = stop_step
         return ExecutionPlan(steps=(step,))
 
     selected = expand_targets(model, targets)

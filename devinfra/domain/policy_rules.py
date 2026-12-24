@@ -33,7 +33,9 @@ def _f(
     fix: str = "",
     subject: str = "",
 ) -> Finding:
-    return Finding(code=code, severity=severity, title=title, message=message, subject=subject, fix=fix)
+    return Finding(
+        code=code, severity=severity, title=title, message=message, subject=subject, fix=fix
+    )
 
 
 # ==================== 内部小工具 ====================
@@ -56,7 +58,7 @@ def _secret_value(view: RuleView, key: str) -> str:
 # ==================== 各规则纯函数（输入已收窄的 RuleView） ====================
 
 
-def _check_runtime(v: RuleView) -> list[Finding]:
+def check_runtime(v: RuleView) -> list[Finding]:
     rt = v.runtime
     out: list[Finding] = []
     if rt.python_ok:
@@ -91,7 +93,9 @@ def _check_runtime(v: RuleView) -> list[Finding]:
             )
         )
     if rt.compose_version_ok:
-        out.append(_f("compose.version_ok", Severity.PASS, "Docker Compose", rt.compose_version or ""))
+        out.append(
+            _f("compose.version_ok", Severity.PASS, "Docker Compose", rt.compose_version or "")
+        )
     else:
         out.append(
             _f(
@@ -105,7 +109,7 @@ def _check_runtime(v: RuleView) -> list[Finding]:
     return out
 
 
-def _check_compose_model(v: RuleView) -> list[Finding]:
+def check_compose_model(v: RuleView) -> list[Finding]:
     if not v.model_error:
         return [_f("model.ok", Severity.PASS, "compose 配置", f"{len(v.model.services)} 个服务")]
     return [
@@ -119,7 +123,7 @@ def _check_compose_model(v: RuleView) -> list[Finding]:
     ]
 
 
-def _check_env_files(v: RuleView) -> list[Finding]:
+def check_env_files(v: RuleView) -> list[Finding]:
     spec, files = v.spec, v.files
     out: list[Finding] = []
     missing_ex = sorted(set(spec.secret_names) - files.example_keys)
@@ -155,7 +159,13 @@ def _check_env_files(v: RuleView) -> list[Finding]:
 
     if not files.dotenv_exists:
         out.append(
-            _f("dotenv.missing", Severity.FAIL, ".env", "缺少 .env", fix="运行 ./dev init 生成（随机密钥，0600）")
+            _f(
+                "dotenv.missing",
+                Severity.FAIL,
+                ".env",
+                "缺少 .env",
+                fix="运行 ./dev init 生成（随机密钥，0600）",
+            )
         )
     elif files.dotenv_mode is None or (files.dotenv_mode & 0o077):
         out.append(
@@ -172,7 +182,7 @@ def _check_env_files(v: RuleView) -> list[Finding]:
     return out
 
 
-def _check_secrets(v: RuleView) -> list[Finding]:
+def check_secrets(v: RuleView) -> list[Finding]:
     targets = (
         v.spec.required_secrets_for(v.targets) if v.is_preflight else list(v.spec.secret_names)
     )
@@ -231,7 +241,7 @@ def _check_secrets(v: RuleView) -> list[Finding]:
     return out
 
 
-def _check_hosts(v: RuleView) -> list[Finding]:
+def check_hosts(v: RuleView) -> list[Finding]:
     out: list[Finding] = []
     bind = _effective_setting(v, "BIND_ADDR")
     bind_err = validate_bind_addr(bind)
@@ -337,7 +347,7 @@ def _check_hosts(v: RuleView) -> list[Finding]:
     return out
 
 
-def _check_dotenv_hygiene(v: RuleView) -> list[Finding]:
+def check_dotenv_hygiene(v: RuleView) -> list[Finding]:
     if not v.files.dotenv_exists:
         return []
     out: list[Finding] = []
@@ -370,7 +380,7 @@ def _check_dotenv_hygiene(v: RuleView) -> list[Finding]:
     return out
 
 
-def _check_slots(v: RuleView) -> list[Finding]:
+def check_slots(v: RuleView) -> list[Finding]:
     running = set(v.running_services)
     active_set: set[str] = running | (set(v.targets) if v.is_preflight else set())
     out: list[Finding] = []
@@ -404,7 +414,7 @@ def _check_slots(v: RuleView) -> list[Finding]:
     return out
 
 
-def _check_invariants(v: RuleView) -> list[Finding]:
+def check_invariants(v: RuleView) -> list[Finding]:
     failures: list[Finding] = []
     messages = {
         "profile": ("写了多个 profile（约定只写一个）", "只保留一个 profile"),
@@ -446,7 +456,7 @@ def _check_invariants(v: RuleView) -> list[Finding]:
     ]
 
 
-def _check_spec_integrity(v: RuleView) -> list[Finding]:
+def check_spec_integrity(v: RuleView) -> list[Finding]:
     spec, m = v.spec, v.model
     fails: list[Finding] = []
     extra_meta = sorted(set(spec.services) - set(m.services))
@@ -589,10 +599,17 @@ def _check_spec_integrity(v: RuleView) -> list[Finding]:
         )
     if fails:
         return fails
-    return [_f("spec.ok", Severity.PASS, "spec 一致性", f"spec.toml 与 compose.yaml 引用一致（{len(m.services)} 个服务）")]
+    return [
+        _f(
+            "spec.ok",
+            Severity.PASS,
+            "spec 一致性",
+            f"spec.toml 与 compose.yaml 引用一致（{len(m.services)} 个服务）",
+        )
+    ]
 
 
-def _check_images(v: RuleView) -> list[Finding]:
+def check_images(v: RuleView) -> list[Finding]:
     unpinned = [n for n in v.targets if is_unpinned_image(v.model.services[n].image)]
     bad = [n for n in unpinned if n not in v.spec.allow_latest]
     exempt = [n for n in unpinned if n in v.spec.allow_latest]
@@ -607,10 +624,17 @@ def _check_images(v: RuleView) -> list[Finding]:
                 fix="在 compose.yaml 中钉到具体版本，或在 spec.toml allow_latest 登记",
             )
         ]
-    return [_f("image.ok", Severity.PASS, "镜像版本", f"无违规 latest（豁免：{', '.join(exempt) or '无'}）")]
+    return [
+        _f(
+            "image.ok",
+            Severity.PASS,
+            "镜像版本",
+            f"无违规 latest（豁免：{', '.join(exempt) or '无'}）",
+        )
+    ]
 
 
-def _check_volumes(v: RuleView) -> list[Finding]:
+def check_volumes(v: RuleView) -> list[Finding]:
     """避免匿名卷：拦截 compose 显式匿名挂载、镜像 VOLUME 未被命名卷/tmpfs 覆盖，并提示运行中匿名卷。"""
     if v.image_volumes_error:
         return [
@@ -691,7 +715,7 @@ def _suggest_free_port(base: int, v: RuleView) -> int | None:
     return None
 
 
-def _check_ports(v: RuleView) -> list[Finding]:
+def check_ports(v: RuleView) -> list[Finding]:
     names = v.targets
     out: list[Finding] = []
     owners: dict[int, list[str]] = {}
@@ -778,7 +802,7 @@ def _check_ports(v: RuleView) -> list[Finding]:
     return out
 
 
-def _check_port_offsets(v: RuleView) -> list[Finding]:
+def check_port_offsets(v: RuleView) -> list[Finding]:
     out: list[Finding] = []
     checked = 0
     for name in v.targets:
@@ -798,7 +822,7 @@ def _check_port_offsets(v: RuleView) -> list[Finding]:
                 var_name = tv.var if tv else ""
                 fix = (
                     f"运行 ./dev doctor --fix-ports（或下次 up 加 --auto-fix-ports）将 {var_name} 自动修正为 {expected}；"
-                    f"若 .env 未设置 {var_name} 则会自动派生，无需手填"
+                    + f"若 .env 未设置 {var_name} 则会自动派生，无需手填"
                     if var_name
                     else f"将目标端口调整为 {expected}"
                 )
@@ -815,13 +839,23 @@ def _check_port_offsets(v: RuleView) -> list[Finding]:
                 )
     if out or checked == 0:
         return out
-    return [_f("port.offset_ok", Severity.PASS, "端口偏移约定", f"{checked} 项声明式端口偏移关系均满足")]
+    return [
+        _f("port.offset_ok", Severity.PASS, "端口偏移约定", f"{checked} 项声明式端口偏移关系均满足")
+    ]
 
 
-def _check_memory(v: RuleView) -> list[Finding]:
+def check_memory(v: RuleView) -> list[Finding]:
     mem_total = v.runtime.docker_mem_total
     if mem_total is None:
-        return [_f("memory.unavailable", Severity.FAIL, "内存预算", "无法获取 Docker VM 内存", fix="确认 Docker daemon 可达")]
+        return [
+            _f(
+                "memory.unavailable",
+                Severity.FAIL,
+                "内存预算",
+                "无法获取 Docker VM 内存",
+                fix="确认 Docker daemon 可达",
+            )
+        ]
     budget = int(mem_total * MEMORY_RATIO)
     running = [s for s in v.running_services if s in v.model.services]
     selected = list(v.targets) if v.is_preflight else []
@@ -854,7 +888,7 @@ def _check_memory(v: RuleView) -> list[Finding]:
     ]
 
 
-def _check_host_resolution(v: RuleView) -> list[Finding]:
+def check_host_resolution(v: RuleView) -> list[Finding]:
     explicit = bool(v.settings.get("ROCKETMQ_HOST"))
     broker_running = "rocketmq-broker" in v.running_services
     if not explicit and not broker_running:
@@ -874,7 +908,7 @@ def _check_host_resolution(v: RuleView) -> list[Finding]:
     return [_f("rmq.dns_ok", Severity.PASS, "RocketMQ 地址", f"宿主机可解析 {host}", subject=host)]
 
 
-def _check_credentials(v: RuleView) -> list[Finding]:
+def check_credentials(v: RuleView) -> list[Finding]:
     """运行中服务的实际凭据与 .env 声明是否一致（由观测分片按 spec.credential_var 预先探测）。"""
     out: list[Finding] = []
     for service, ok in sorted(v.credential_checks.items()):

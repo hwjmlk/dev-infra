@@ -74,6 +74,10 @@ def _safe_call(fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> Result[
         return Result(error=str(exc))
 
 
+def _collect_containers(ctx: AppContext) -> tuple[ContainerInfo, ...]:
+    return tuple(ctx.probe.containers(ctx.compose.project_name))
+
+
 def _probe_runtime(ctx: AppContext) -> RuntimeInfo:
     def safe_compose_version() -> str | None:
         try:
@@ -153,9 +157,7 @@ def _probe_credentials(
         sec = settings.get_secret(sspec.credential_var)
         if sec is None or not sec.expose():
             continue
-        container = next(
-            (c for c in containers if c.service == service_name and c.running), None
-        )
+        container = next((c for c in containers if c.service == service_name and c.running), None)
         if container is None or not container.name:
             continue
         try:
@@ -193,7 +195,9 @@ def collect_observation(
     wanted = _expand_slices(wanted)
 
     model_res = (
-        _safe_call(ctx.compose.model) if Slice.MODEL in wanted else Result[ComposeModel](error="未采集")
+        _safe_call(ctx.compose.model)
+        if Slice.MODEL in wanted
+        else Result[ComposeModel](error="未采集")
     )
     settings_res = (
         _safe_call(ctx.compose.settings)
@@ -206,7 +210,7 @@ def collect_observation(
         else Result[RuntimeInfo](error="未采集")
     )
     containers_res = (
-        _safe_call(ctx.probe.containers, ctx.compose.project_name)
+        _safe_call(_collect_containers, ctx)
         if Slice.CONTAINERS in wanted
         else Result[tuple[ContainerInfo, ...]](error="未采集")
     )
@@ -218,9 +222,8 @@ def collect_observation(
 
     credential_checks: dict[str, bool] = {}
     if Slice.CREDENTIALS in wanted and containers_res.ok and settings_res.ok:
-        credential_checks = _safe_call(
-            _probe_credentials, ctx, containers_res.value, settings_res.value
-        ).value or {}
+        cred_res = _safe_call(_probe_credentials, ctx, containers_res.value, settings_res.value)
+        credential_checks = cred_res.value if cred_res.ok else {}
 
     image_volumes: dict[str, tuple[str, ...]] = {}
     image_volumes_error = ""

@@ -62,7 +62,6 @@ class ComposeConfigReader:
         self._settings_cache: SettingsSnapshot | None = None
         self._raw_port_vars_cache: tuple[PortVarSpec, ...] | None = None
         self._raw_json_cache: dict[str, object] | None = None
-        self._raw_lock: threading.Lock = threading.Lock()
         self._cache_lock: threading.Lock = threading.Lock()
 
     @property
@@ -110,7 +109,7 @@ class ComposeConfigReader:
     def _raw_config(self) -> dict[str, object]:
         """未插值 compose 配置（--no-interpolate）：供 model() 与派生端口共享同一份结果。"""
         if self._raw_json_cache is None:
-            with self._raw_lock:
+            with self._cache_lock:
                 if self._raw_json_cache is None:
                     # --no-interpolate 不依赖任何环境值，无需也不应注入派生 env，避免递归；
                     # 双检锁保证 model() 与 settings() 共享同一次子进程结果。
@@ -185,9 +184,7 @@ class ComposeConfigReader:
     ) -> tuple[subprocess.CompletedProcess[str], bool]:
         """只读 compose 调用：失败时用安全 host 覆盖重试一次，返回 (结果, 是否降级)。"""
         argv = compose_base_argv(self.root, ("*",), progress=False) + args
-        proc = self._exec_fn(
-            argv, capture=True, timeout=timeout, include_derived=include_derived
-        )
+        proc = self._exec_fn(argv, capture=True, timeout=timeout, include_derived=include_derived)
         fallback = False
         if proc.returncode != 0:
             proc = self._exec_fn(

@@ -91,11 +91,12 @@
   变化都会在前置守卫中止执行。
 - **脱敏按密钥长度降序替换**：`redact_secrets` 先替换更长的密钥，避免短密钥先命中破坏长密钥匹配；
   不再跳过长度 <4 的密钥。
-- **模块拆分约定**：策略引擎（`domain/policy.py`）、规则实现与自带中文案（`domain/policy_rules.py`）、
-  类型（`domain/policy_types.py`）分离，不再维护全局文案注册表；Finding 自带完整 `title`/`message`/`fix`，
-  `to_dict()` 即对外 JSON 契约。Compose 适配器拆为只读配置读取（`adapters/compose_config.py`）与计划执行
-  （`adapters/compose_exec.py`），`SubprocessCompose` 是门面并承载 `_run_streamed`；CLI 命令表由
-  `cli/table.py` 声明，命令函数直接消费 `argparse.Namespace`，不设 Options 中间层。
+- **模块拆分约定**：策略引擎（`domain/policy.py`）、规则实现与自带中文案（`domain/policy_rules.py`，
+  以 `check_*` 导出供引擎注册）、类型（`domain/policy_types.py`）分离，不再维护全局文案注册表；
+  Finding 自带完整 `title`/`message`/`fix`，`to_dict()` 即对外 JSON 契约。Compose 适配器拆为只读配置读取
+  （`adapters/compose_config.py`）与 `SubprocessCompose`（`adapters/compose_cli.py`，承载计划执行与
+  `_run_streamed`）；CLI 命令表由 `cli/table.py` 声明，命令函数直接消费 `argparse.Namespace`，
+  不设 Options 中间层。
 - **禁止匿名卷的判定口径**：`ServiceModel` 从 `docker compose config` 解析 `mount_targets`
   （命名卷 / bind / tmpfs 的容器目标路径）与 `anonymous_volumes`（短语法 `- /path` 或长语法缺 `source`）；
   `Slice.VOLUMES` 通过 `docker image inspect --format '{{json .Config.Volumes}}'` 批量读取镜像声明的

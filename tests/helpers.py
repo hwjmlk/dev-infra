@@ -480,9 +480,7 @@ class FakeProbe:
         expected = self.db_passwords.get(container_name, self.default_password)
         return True if expected is None else expected == password
 
-    def credential_auth_ok(
-        self, service: str, container_name: str, password: str
-    ) -> bool | None:
+    def credential_auth_ok(self, service: str, container_name: str, password: str) -> bool | None:
         if service == "mysql":
             return self.mysql_auth_ok(container_name, password)
         return None

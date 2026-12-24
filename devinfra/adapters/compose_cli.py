@@ -1,4 +1,4 @@
-"""SubprocessCompose：ComposePort 的门面实现，组合配置读取器与执行器。
+"""SubprocessCompose：ComposePort 实现，组合只读配置读取与流式变更执行。
 
 执行约束：
 - 绝不自动重试变更/逃生命令（非零只执行一次）；只有只读读取在非法 host 失败时降级重读一次。
@@ -19,19 +19,22 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
-from ..domain.settings import redact_secrets
-
 from ..domain.models import ComposeModel, SettingsSnapshot
-from ..domain.planner import ExecutionEvent, ExecutionPlan, ExecutionReport, OutputLine
+from ..domain.planner import (
+    ExecutionEvent,
+    ExecutionPlan,
+    ExecutionReport,
+    OutputLine,
+    StepFinished,
+    StepReport,
+    StepStarted,
+    compose_base_argv,
+)
+from ..domain.settings import redact_secrets
 from ..domain.specs import Spec
 from ..errors import DaemonError, DevError
 from ..ports import CmdResult
-from .compose_config import (
-    DEFAULT_PROJECT_NAME,
-    SAFE_HOST_OVERRIDES,
-    ComposeConfigReader,
-)
-from .compose_exec import ComposeExecutor
+from .compose_config import ComposeConfigReader
 
 
 class SubprocessCompose:
@@ -42,12 +45,6 @@ class SubprocessCompose:
         )
         self._reader: ComposeConfigReader = ComposeConfigReader(
             self.root, spec, self._process_env, exec_fn=self._exec
-        )
-        self._executor: ComposeExecutor = ComposeExecutor(
-            self.root,
-            self._reader,
-            exec_fn=self._exec,
-            stream_fn=self._run_streamed,
         )
 
     @property
@@ -111,7 +108,62 @@ class SubprocessCompose:
         dry_run: bool = False,
         on_event: Callable[[ExecutionEvent], None] | None = None,
     ) -> ExecutionReport:
-        return self._executor.execute(plan, dry_run=dry_run, on_event=on_event)
+        if dry_run:
+            steps = [
+                StepReport(
+                    action=s.action,
+                    argv=list(s.argv),
+                    returncode=0,
+                    duration_ms=0,
+                    status="succeeded",
+                )
+                for s in plan.steps
+            ]
+            return ExecutionReport(status="succeeded", steps=steps, dry_run=True)
+
+        steps: list[StepReport] = []
+        final_status = "succeeded"
+        total = len(plan.steps)
+        try:
+            for idx, step in enumerate(plan.steps):
+                argv = list(step.argv)
+                if on_event is not None:
+                    on_event(StepStarted(index=idx, total=total, action=step.action, argv=argv))
+                start = time.monotonic()
+                rc, timed_out, err_tail = self._run_streamed(idx, argv, step.timeout, on_event)
+                duration_ms = int((time.monotonic() - start) * 1000)
+                if timed_out:
+                    st, final_status, rc = "unknown", "unknown", 124
+                elif rc != 0:
+                    st = "failed"
+                    final_status = "failed" if idx == 0 else "partially_applied"
+                else:
+                    st = "succeeded"
+                steps.append(
+                    StepReport(
+                        action=step.action,
+                        argv=argv,
+                        returncode=rc,
+                        duration_ms=duration_ms,
+                        stderr_tail=err_tail,
+                        status=st,
+                    )
+                )
+                if on_event is not None:
+                    on_event(
+                        StepFinished(
+                            index=idx,
+                            action=step.action,
+                            returncode=rc,
+                            status=st,
+                            duration_ms=duration_ms,
+                        )
+                    )
+                if st != "succeeded":
+                    break
+        finally:
+            self._reader.invalidate_cache()
+        return ExecutionReport(status=final_status, steps=steps, dry_run=False)
 
     def _run_streamed(
         self,
@@ -232,17 +284,34 @@ class SubprocessCompose:
     # ==================== 容器内命令与逃生透传 ====================
 
     def exec_container(self, service: str, cmd: list[str], *, tty: bool) -> CmdResult:
-        return self._executor.exec_container(service, cmd, tty=tty)
+        flags = "-it" if tty else "-T"
+        argv = compose_base_argv(self.root, ("*",), progress=False) + [
+            "exec",
+            flags,
+            service,
+            *cmd,
+        ]
+        proc = self._exec(argv, capture=False, timeout=None)
+        return CmdResult(returncode=proc.returncode)
 
     def logs(self, service: str, *, follow: bool, tail: int | None) -> CmdResult:
-        return self._executor.logs(service, follow=follow, tail=tail)
+        log_args = ["logs"]
+        if follow:
+            log_args.append("-f")
+        if tail is not None:
+            log_args += ["--tail", str(tail)]
+        log_args.append(service)
+        argv = compose_base_argv(self.root, ("*",), progress=False) + log_args
+        proc = self._exec(argv, capture=False, timeout=None)
+        return CmdResult(returncode=proc.returncode)
 
     def passthrough(self, args: list[str]) -> CmdResult:
-        return self._executor.passthrough(args)
+        argv = compose_base_argv(self.root, (), progress=False) + list(args)
+        try:
+            proc = self._exec(argv, capture=False, timeout=None)
+        finally:
+            self._reader.invalidate_cache()
+        return CmdResult(returncode=proc.returncode)
 
 
-__all__ = [
-    "DEFAULT_PROJECT_NAME",
-    "SAFE_HOST_OVERRIDES",
-    "SubprocessCompose",
-]
+__all__ = ["SubprocessCompose"]

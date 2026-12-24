@@ -315,7 +315,9 @@ class PolicyTests(unittest.TestCase):
         import devinfra.domain.policy as pol
 
         original_rules = pol.RULES
-        waiver = Finding(code="custom.waived", severity=Severity.INFO, title="自定义豁免", message="已跳过")
+        waiver = Finding(
+            code="custom.waived", severity=Severity.INFO, title="自定义豁免", message="已跳过"
+        )
         custom_rule = Rule(
             check=lambda _v: [
                 Finding(
@@ -361,7 +363,9 @@ class MessageCatalogTests(unittest.TestCase):
                     self.assertTrue(f.title.strip(), f"{f.code} 缺少 title")
                     self.assertTrue(f.message.strip(), f"{f.code} 缺少 message")
                     d = f.to_dict()
-                    self.assertEqual(set(d), {"code", "severity", "subject", "title", "message", "fix"})
+                    self.assertEqual(
+                        set(d), {"code", "severity", "subject", "title", "message", "fix"}
+                    )
                     json.dumps(d, ensure_ascii=False)
 
 

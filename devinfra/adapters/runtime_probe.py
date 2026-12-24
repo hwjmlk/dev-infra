@@ -7,11 +7,14 @@ import os
 import re
 import socket
 import subprocess
-from typing import cast
+from collections.abc import Callable
+from typing import TypeVar, cast
 
 from ..domain.models import ContainerInfo
 from ..errors import DaemonError, DevError
 from ..ports import CmdResult
+
+T = TypeVar("T")
 
 PORT_MAP_RE = re.compile(r":(\d+)->(\d+)/tcp")
 ANON_VOLUME_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -221,69 +224,32 @@ class LocalRuntimeProbe:
                     break
         return result
 
-    def image_ids(self, refs: list[str]) -> dict[str, str]:
-        if not refs:
-            return {}
-        # 镜像 refs 顺序与 inspect 输出顺序一致（同一 ref 去重处理）
+    def _inspect_images(self, refs: list[str], fmt: str, parse: Callable[[str], T]) -> dict[str, T]:
+        """批量 inspect 镜像；个别镜像未 pull 时逐个回退，daemon 不可用则抛 DaemonError。"""
         uniq = list(dict.fromkeys(refs))
-        proc = self._run(["docker", "image", "inspect", *uniq, "--format", "{{.Id}}"], timeout=20.0)
-        if proc.returncode != 0:
-            if _is_daemon_unavailable(proc.stderr):
-                raise DaemonError("docker image inspect 失败：" + proc.stderr.strip())
-            # 个别镜像未 pull 时批量命令失败：逐个回退，成功的保留
-            out_single: dict[str, str] = {}
-            for ref in uniq:
-                p = self._run(
-                    ["docker", "image", "inspect", ref, "--format", "{{.Id}}"], timeout=10.0
-                )
-                if p.returncode != 0 and _is_daemon_unavailable(p.stderr):
-                    raise DaemonError("docker image inspect 失败：" + p.stderr.strip())
-                if p.returncode == 0:
-                    out_single[ref] = p.stdout.strip()
-            return out_single
-        lines = proc.stdout.splitlines()
-        return {
-            ref: lines[i].strip()
-            for i, ref in enumerate(uniq)
-            if i < len(lines) and lines[i].strip()
-        }
+        if not uniq:
+            return {}
+        # inspect 输出顺序与 refs 一致（去重后按位对应）
+        proc = self._run(["docker", "image", "inspect", *uniq, "--format", fmt], timeout=20.0)
+        if proc.returncode == 0:
+            lines = proc.stdout.splitlines()
+            return {ref: parse(lines[i].strip()) for i, ref in enumerate(uniq) if i < len(lines)}
+        if _is_daemon_unavailable(proc.stderr):
+            raise DaemonError("docker image inspect 失败：" + proc.stderr.strip())
+        out: dict[str, T] = {}
+        for ref in uniq:
+            p = self._run(["docker", "image", "inspect", ref, "--format", fmt], timeout=10.0)
+            if p.returncode != 0 and _is_daemon_unavailable(p.stderr):
+                raise DaemonError("docker image inspect 失败：" + p.stderr.strip())
+            if p.returncode == 0:
+                out[ref] = parse(p.stdout.strip())
+        return out
+
+    def image_ids(self, refs: list[str]) -> dict[str, str]:
+        return self._inspect_images(refs, "{{.Id}}", str)
 
     def image_volumes(self, refs: list[str]) -> dict[str, tuple[str, ...]]:
-        if not refs:
-            return {}
-        uniq = list(dict.fromkeys(refs))
-        proc = self._run(
-            ["docker", "image", "inspect", *uniq, "--format", "{{json .Config.Volumes}}"],
-            timeout=20.0,
-        )
-        if proc.returncode != 0:
-            if _is_daemon_unavailable(proc.stderr):
-                raise DaemonError("docker image inspect 失败：" + proc.stderr.strip())
-            # 个别镜像未 pull 时批量命令失败：逐个回退，成功的保留
-            out_single: dict[str, tuple[str, ...]] = {}
-            for ref in uniq:
-                p = self._run(
-                    [
-                        "docker",
-                        "image",
-                        "inspect",
-                        ref,
-                        "--format",
-                        "{{json .Config.Volumes}}",
-                    ],
-                    timeout=10.0,
-                )
-                if p.returncode != 0 and _is_daemon_unavailable(p.stderr):
-                    raise DaemonError("docker image inspect 失败：" + p.stderr.strip())
-                if p.returncode == 0:
-                    out_single[ref] = parse_image_volumes(p.stdout.strip())
-            return out_single
-        lines = proc.stdout.splitlines()
-        return {
-            ref: parse_image_volumes(lines[i].strip())
-            for i, ref in enumerate(uniq)
-            if i < len(lines)
-        }
+        return self._inspect_images(refs, "{{json .Config.Volumes}}", parse_image_volumes)
 
     def recent_logs(self, container_name: str, tail: int = 30) -> str:
         try:
@@ -321,9 +287,7 @@ class LocalRuntimeProbe:
         )
         return classify_mysql_auth(res.returncode, res.stderr)
 
-    def credential_auth_ok(
-        self, service: str, container_name: str, password: str
-    ) -> bool | None:
+    def credential_auth_ok(self, service: str, container_name: str, password: str) -> bool | None:
         if service == "mysql":
             return self.mysql_auth_ok(container_name, password)
         return None

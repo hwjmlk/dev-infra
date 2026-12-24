@@ -55,9 +55,7 @@ def _validate_init(ns: argparse.Namespace) -> None:
 def _validate_restart(ns: argparse.Namespace) -> None:
     if not arg_strs(ns, "services"):
         raise UsageError("restart 至少需要指定一个服务或分组")
-    if not arg_bool(ns, "recreate") and (
-        arg_bool(ns, "force") or arg_bool(ns, "auto_fix_ports")
-    ):
+    if not arg_bool(ns, "recreate") and (arg_bool(ns, "force") or arg_bool(ns, "auto_fix_ports")):
         raise UsageError("--force / --auto-fix-ports 仅能与 --recreate 同时使用")
     _validate_wait_timeout(ns)
 
@@ -173,9 +171,7 @@ def _run_clean(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> Comman
     return CommandResult(data=res, text=plan_summary("clean", res))
 
 
-def _run_rotate_secret(
-    ctx: AppContext, ns: argparse.Namespace, io: IoOptions
-) -> CommandResult:
+def _run_rotate_secret(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
     dry_run = arg_bool(ns, "dry_run")
     res = rotation.rotate_secret(
         ctx,
@@ -287,14 +283,8 @@ def _configure_up(p: argparse.ArgumentParser) -> None:
     )
 
 
-def _configure_down(p: argparse.ArgumentParser) -> None:
-    p.add_argument("targets", nargs="*", help="只移除指定服务/分组；缺省为整个项目")
-    p.add_argument("--force", action="store_true", help="忽略反向依赖保护")
-    p.add_argument("--dry-run", action="store_true", help="只打印将执行的 compose 命令")
-
-
-def _configure_stop(p: argparse.ArgumentParser) -> None:
-    p.add_argument("targets", nargs="*", help="只停止指定服务/分组；缺省为整个项目")
+def _configure_teardown(p: argparse.ArgumentParser) -> None:
+    p.add_argument("targets", nargs="*", help="只作用于指定服务/分组；缺省为整个项目")
     p.add_argument("--force", action="store_true", help="忽略反向依赖保护")
     p.add_argument("--dry-run", action="store_true", help="只打印将执行的 compose 命令")
 
@@ -312,10 +302,6 @@ def _configure_restart(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--auto-fix-ports", action="store_true", help="--recreate 预检前自动修正联动端口写回 .env"
     )
-
-
-def _configure_noop(p: argparse.ArgumentParser) -> None:
-    _ = p
 
 
 def _configure_urls(p: argparse.ArgumentParser) -> None:
@@ -375,23 +361,71 @@ def _configure_compose(p: argparse.ArgumentParser) -> None:
 
 
 COMMANDS: tuple[CommandSpec, ...] = (
-    CommandSpec("init", "生成 .env（随机密钥，权限 0600）或同步 .env.example", _configure_init, _run_init, _validate_init),
-    CommandSpec("up", "启动服务（默认栈 / 服务名 / 分组名）", _configure_up, _run_up, _validate_wait_timeout),
-    CommandSpec("down", "停止并移除容器（无参数=全部；不删卷；不连带依赖）", _configure_down, _run_down),
-    CommandSpec("stop", "只停止不删除（无参数=全部；不连带依赖）", _configure_stop, _run_stop),
-    CommandSpec("restart", "重启指定服务或分组（改 .env/镜像请用 --recreate 或 up）", _configure_restart, _run_restart, _validate_restart),
-    CommandSpec("ps", "查看全部项目容器状态与配置漂移（含未创建/已停止）", _configure_noop, _run_ps),
-    CommandSpec("urls", "打印访问地址（默认只显示运行中服务，端口取容器实际绑定）", _configure_urls, _run_urls),
-    CommandSpec("logs", "查看单个服务日志（无超时、不重试）", _configure_logs, _run_logs, passthrough=True),
+    CommandSpec(
+        "init",
+        "生成 .env（随机密钥，权限 0600）或同步 .env.example",
+        _configure_init,
+        _run_init,
+        _validate_init,
+    ),
+    CommandSpec(
+        "up", "启动服务（默认栈 / 服务名 / 分组名）", _configure_up, _run_up, _validate_wait_timeout
+    ),
+    CommandSpec(
+        "down", "停止并移除容器（无参数=全部；不删卷；不连带依赖）", _configure_teardown, _run_down
+    ),
+    CommandSpec("stop", "只停止不删除（无参数=全部；不连带依赖）", _configure_teardown, _run_stop),
+    CommandSpec(
+        "restart",
+        "重启指定服务或分组（改 .env/镜像请用 --recreate 或 up）",
+        _configure_restart,
+        _run_restart,
+        _validate_restart,
+    ),
+    CommandSpec("ps", "查看全部项目容器状态与配置漂移（含未创建/已停止）", None, _run_ps),
+    CommandSpec(
+        "urls",
+        "打印访问地址（默认只显示运行中服务，端口取容器实际绑定）",
+        _configure_urls,
+        _run_urls,
+    ),
+    CommandSpec(
+        "logs", "查看单个服务日志（无超时、不重试）", _configure_logs, _run_logs, passthrough=True
+    ),
     CommandSpec("pull", "拉取镜像（缺省为全部服务）", _configure_pull, _run_pull),
     CommandSpec("clean", "删除全部容器、网络与数据卷（不可逆）", _configure_clean, _run_clean),
-    CommandSpec("exec", "在容器内执行命令（透传容器命令退出码）", _configure_exec, _run_exec, passthrough=True),
-    CommandSpec("doctor", "环境体检：密钥/端口/内存/一致性/运行中凭据一致性（默认只读）", _configure_doctor, _run_doctor),
-    CommandSpec("rotate-secret", "在线轮换服务密码：库内改密 → 写 .env → 重建 → 验证（失败自动回滚）", _configure_rotate_secret, _run_rotate_secret, _validate_rotate_secret),
-    CommandSpec("diff", "三维漂移对比（配置 hash/端口 + 镜像 ID + 运行健康）", _configure_diff, _run_diff),
-    CommandSpec("env", "列出全部已声明变量（密钥脱敏、当前有效值与来源）", _configure_noop, _run_env),
-    CommandSpec("versions", "列出服务镜像与版本", _configure_noop, _run_versions),
-    CommandSpec("compose", "逃生口：透传任意 docker compose 参数（无超时、不重试）", _configure_compose, _run_compose, passthrough=True),
+    CommandSpec(
+        "exec",
+        "在容器内执行命令（透传容器命令退出码）",
+        _configure_exec,
+        _run_exec,
+        passthrough=True,
+    ),
+    CommandSpec(
+        "doctor",
+        "环境体检：密钥/端口/内存/一致性/运行中凭据一致性（默认只读）",
+        _configure_doctor,
+        _run_doctor,
+    ),
+    CommandSpec(
+        "rotate-secret",
+        "在线轮换服务密码：库内改密 → 写 .env → 重建 → 验证（失败自动回滚）",
+        _configure_rotate_secret,
+        _run_rotate_secret,
+        _validate_rotate_secret,
+    ),
+    CommandSpec(
+        "diff", "三维漂移对比（配置 hash/端口 + 镜像 ID + 运行健康）", _configure_diff, _run_diff
+    ),
+    CommandSpec("env", "列出全部已声明变量（密钥脱敏、当前有效值与来源）", None, _run_env),
+    CommandSpec("versions", "列出服务镜像与版本", None, _run_versions),
+    CommandSpec(
+        "compose",
+        "逃生口：透传任意 docker compose 参数（无超时、不重试）",
+        _configure_compose,
+        _run_compose,
+        passthrough=True,
+    ),
 )
 
 COMMANDS_BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in COMMANDS}
