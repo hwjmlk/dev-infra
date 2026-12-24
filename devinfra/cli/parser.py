@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import NoReturn
 
-from .command_spec import add_mutate_flags, add_output_flags
+from .command_spec import add_output_flags
 from .table import COMMANDS
 
 
@@ -26,18 +26,6 @@ def detect_json_request(argv: list[str]) -> bool:
         if token == "--json" or token == "--output=json":
             return True
         if token == "--output" and idx + 1 < len(argv) and argv[idx + 1] == "json":
-            return True
-    return False
-
-
-def detect_stream_request(argv: list[str]) -> bool:
-    """在解析前识别是否请求 NDJSON 流式输出，保证 argparse 失败时仍输出最终 result 行。"""
-    for idx, token in enumerate(argv):
-        if token == "--":
-            break
-        if token == "--stream=jsonl":
-            return True
-        if token == "--stream" and idx + 1 < len(argv) and argv[idx + 1] == "jsonl":
             return True
     return False
 
@@ -77,9 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     for spec in COMMANDS:
         p = sub.add_parser(spec.name, help=spec.help)
         spec.configure(p)
-        if spec.streamable:
-            add_mutate_flags(p)
-        elif spec.output_flags:
+        if not spec.passthrough:
             add_output_flags(p)
     p = sub.add_parser("help", help="显示帮助")
     p.add_argument("topic", nargs="?", help="命令名")

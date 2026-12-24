@@ -1,10 +1,8 @@
 """CLI 入口与命令分发：按 COMMANDS 表分发，统一 JSON Envelope、NDJSON 事件流与语义化退出码。
 
 输出契约：
-- `--output json` / `--json`（不带 --stream）：stdout 恒为单个合法 JSON Envelope。
-- `--stream jsonl`：stdout 为 NDJSON 流，每行一个合法 JSON 对象：
-  中间行 type ∈ {step_started, output_line, step_finished}；
-  最后一行恒为 type="result" 的紧凑结果 Envelope（失败亦如此）。
+- `--output json` / `--json`：stdout 恒为单个合法 JSON Envelope（成功与失败一致）。
+- 文本模式：步骤进度与日志走 stderr，最终结果文本走 stdout。
 - 退出码：0 成功；1 预检/体检/前置守卫失败；2 用法错误；3 spec 错误；4 daemon 不可用；
   5 Compose 执行失败；6 项目锁冲突；exec/logs/compose 透传真实退出码。
 """
@@ -38,7 +36,6 @@ from .parser import (
     build_parser,
     detect_command,
     detect_json_request,
-    detect_stream_request,
     output_format,
 )
 from .table import COMMANDS_BY_NAME
@@ -86,15 +83,8 @@ def _print_envelope(
     command: str,
     data: object,
     error: dict[str, object] | None,
-    *,
-    stream_result: bool = False,
 ) -> None:
-    payload = _envelope_payload(ok, command, data, error)
-    if stream_result:
-        payload = {"type": "result", **payload}
-        print(render.to_json_compact(payload), flush=True)
-    else:
-        print(render.to_json(payload))
+    print(render.to_json(_envelope_payload(ok, command, data, error)))
 
 
 def _help_text(parser: argparse.ArgumentParser, topic: str | None) -> str:
@@ -113,8 +103,7 @@ def _help_text(parser: argparse.ArgumentParser, topic: str | None) -> str:
     return out.getvalue()
 
 
-def _handle_error(exc: DevError, fmt: str, command_label: str, stream: str | None = None) -> int:
-    is_stream = stream == "jsonl"
+def _handle_error(exc: DevError, fmt: str, command_label: str) -> int:
     err_obj: dict[str, object] = {"code": exc.code, "message": str(exc)}
     data_obj: object = None
     text_err = f"❌ {exc}"
@@ -136,8 +125,8 @@ def _handle_error(exc: DevError, fmt: str, command_label: str, stream: str | Non
             "diagnosis": diagnosis,
             "dry_run": rep.dry_run,
         }
-    if is_stream or fmt == "json":
-        _print_envelope(False, command_label, data_obj, err_obj, stream_result=is_stream)
+    if fmt == "json":
+        _print_envelope(False, command_label, data_obj, err_obj)
     else:
         print(text_err, file=sys.stderr)
     return exc.exit_code
@@ -156,15 +145,7 @@ def main(
         ns = parser.parse_args(raw_argv)
     except ArgParseError as exc:
         command_label = detect_command(raw_argv) or "help"
-        if detect_stream_request(raw_argv):
-            _print_envelope(
-                False,
-                command_label,
-                None,
-                {"code": "usage_error", "message": str(exc)},
-                stream_result=True,
-            )
-        elif detect_json_request(raw_argv):
+        if detect_json_request(raw_argv):
             _print_envelope(
                 False,
                 command_label,
@@ -178,8 +159,6 @@ def main(
         return int(exc.code or 0)
 
     fmt = output_format(ns)
-    raw_stream = getattr(ns, "stream", None)
-    stream = raw_stream if isinstance(raw_stream, str) else None
     raw_cmd_name = getattr(ns, "command", None)
     command_label = raw_cmd_name if isinstance(raw_cmd_name, str) and raw_cmd_name else "help"
     try:
@@ -198,31 +177,30 @@ def main(
             raise UsageError(f"未知子命令：{command_label}")
         if spec.validate is not None:
             spec.validate(ns)
-        if not spec.output_flags and (fmt == "json" or stream is not None):
-            raise UsageError(f"{command_label} 直接透传子进程输出，不支持 --output/--json/--stream")
+        if spec.passthrough and fmt == "json":
+            raise UsageError(f"{command_label} 直接透传子进程输出，不支持 --output/--json")
 
         env = dict(os.environ) if process_env is None else dict(process_env)
         root = resolve_root(env)
         ctx = ctx_factory(root) if ctx_factory is not None else build_context(root, env)
         io = IoOptions(
             fmt=fmt,
-            stream=stream,
             tty=sys.stdin.isatty() and sys.stdout.isatty(),
             confirm=confirm_fn,
         )
-        res = spec.run(ctx, spec.options(ns), io)
+        res = spec.run(ctx, ns, io)
         if res.passthrough:
             if res.text:
                 print(res.text, file=sys.stderr)
             return res.exit_code
         ok = res.error is None
-        if stream == "jsonl" or fmt == "json":
-            _print_envelope(ok, command_label, res.data, res.error, stream_result=stream == "jsonl")
+        if fmt == "json":
+            _print_envelope(ok, command_label, res.data, res.error)
         else:
             print(res.text)
         return res.exit_code
     except DevError as exc:
-        return _handle_error(exc, fmt, command_label, stream=stream)
+        return _handle_error(exc, fmt, command_label)
     except BrokenPipeError:
         try:
             sys.stdout.close()
@@ -234,7 +212,6 @@ def main(
             DevError(f"系统 IO 错误：{exc}", code="os_error", exit_code=1),
             fmt,
             command_label,
-            stream=stream,
         )
     except KeyboardInterrupt:
         print("\n已中断", file=sys.stderr)

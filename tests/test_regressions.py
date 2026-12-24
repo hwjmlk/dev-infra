@@ -172,18 +172,15 @@ class ArgParseContractTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(json.loads(out.getvalue())["error"]["code"], "usage_error")
 
-    def test_argparse_error_with_stream_emits_result_line(self) -> None:
+    def test_argparse_error_with_json_flag_emits_envelope_even_with_stream(self) -> None:
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             rc = main(
-                ["up", "--stream", "jsonl", "--not-a-flag"],
+                ["--json", "up", "--stream", "jsonl"],
                 ctx_factory=lambda _r: self.fail("no ctx"),
             )
         self.assertEqual(rc, 2)
-        lines = [ln for ln in out.getvalue().splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 1)
-        payload = json.loads(lines[-1])
-        self.assertEqual(payload["type"], "result")
+        payload = json.loads(out.getvalue())
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], "usage_error")
         self.assertEqual(payload["command"], "up")

@@ -91,7 +91,7 @@ RocketMQ Dashboard 的 `/tmp`）用 `tmpfs` 覆盖，不产生匿名卷。
 
 ## 输出格式与退出码
 
-- 默认输出人类可读文本；步骤进度和日志走 stderr，最终结果走 stdout。
+- 默认输出人类可读文本；步骤进度和日志走 stderr，最终结果走 stdout；输出中的密钥明文会被替换为 `********`。
 - `--json`（等同 `--output json`）：成功和失败都向 stdout 输出单个合法 JSON 对象：
 
   ```json
@@ -100,9 +100,7 @@ RocketMQ Dashboard 的 `/tmp`）用 `tmpfs` 覆盖，不产生匿名卷。
 
   失败时 `ok=false`，`error` 含 `{code, message}`；预检失败时附带 `error.findings`，每项含
   `code` / `severity` / `subject` / `title` / `message` / `fix`。
-- 变更命令加 `--stream jsonl`：输出 NDJSON 事件流（`step_started` / `output_line` / `step_finished`），
-  最后一行固定是 `type="result"` 的结果对象；输出中的密钥明文会被替换为 `********`。
-- `logs` / `exec` / `compose` 是直接透传子进程输出的命令，不支持 `--json` / `--output` / `--stream`，传入会返回用法错误（退出码 2）。
+- `logs` / `exec` / `compose` 是直接透传子进程输出的命令，不支持 `--json` / `--output`，传入会返回用法错误（退出码 2）。
 - 交互确认被取消（如 `clean` 输入 `no`）时按失败处理：退出码 1，`error.code` 为 `cancelled`。
 - 端口偏移 `port_offsets` 的 `base` / `target` 必须为 1–65535 且 `target > base`，写错会在加载 `spec.toml` 时报错（退出码 3）。
 

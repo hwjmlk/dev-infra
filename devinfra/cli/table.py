@@ -1,4 +1,4 @@
-"""业务命令表：每条命令声明参数、选项解析、校验与执行，CLI 入口只按表分发。"""
+"""业务命令表：每条命令声明参数、校验与执行，CLI 入口只按表分发。"""
 
 from __future__ import annotations
 
@@ -20,22 +20,6 @@ from .command_spec import (
     arg_strs,
     make_on_event,
     strip_sep,
-)
-from .options import (
-    CleanOptions,
-    ComposeOptions,
-    DiffOptions,
-    DoctorOptions,
-    EmptyOptions,
-    ExecOptions,
-    InitOptions,
-    LogsOptions,
-    PullOptions,
-    RestartOptions,
-    RotateSecretOptions,
-    TeardownOptions,
-    UpOptions,
-    UrlsOptions,
 )
 from .render import (
     plan_summary,
@@ -84,185 +68,86 @@ def _validate_rotate_secret(ns: argparse.Namespace) -> None:
     _validate_wait_timeout(ns)
 
 
-def _validate_exec(ns: argparse.Namespace) -> None:
-    if not arg_str(ns, "service") or not arg_strs(ns, "cmd"):
-        raise UsageError("用法：./dev exec <服务> -- <命令...>")
-
-
-def _validate_logs(ns: argparse.Namespace) -> None:
-    tail = arg_int_opt(ns, "tail")
-    if tail is not None and tail < 0:
-        raise UsageError("--tail 不能为负数")
-
-
-def _validate_compose(ns: argparse.Namespace) -> None:
-    if not strip_sep(arg_strs(ns, "args")):
-        raise UsageError("用法：./dev compose -- <docker compose 参数...>")
-
-
-# ==================== Namespace -> 强类型选项 ====================
-
-
-def _parse_init(ns: argparse.Namespace) -> InitOptions:
-    return InitOptions(
-        force=arg_bool(ns, "force"),
-        rotate_secrets=arg_bool(ns, "rotate_secrets"),
-        example=arg_bool(ns, "example"),
-    )
-
-
-def _parse_up(ns: argparse.Namespace) -> UpOptions:
-    return UpOptions(
-        targets=arg_strs(ns, "targets"),
-        force=arg_bool(ns, "force"),
-        dry_run=arg_bool(ns, "dry_run"),
-        wait_timeout=arg_int(ns, "wait_timeout", 300),
-        auto_fix_ports=arg_bool(ns, "auto_fix_ports"),
-    )
-
-
-def _parse_teardown(ns: argparse.Namespace) -> TeardownOptions:
-    return TeardownOptions(
-        targets=arg_strs(ns, "targets"),
-        force=arg_bool(ns, "force"),
-        dry_run=arg_bool(ns, "dry_run"),
-    )
-
-
-def _parse_restart(ns: argparse.Namespace) -> RestartOptions:
-    return RestartOptions(
-        services=arg_strs(ns, "services"),
-        recreate=arg_bool(ns, "recreate"),
-        force=arg_bool(ns, "force"),
-        dry_run=arg_bool(ns, "dry_run"),
-        wait_timeout=arg_int(ns, "wait_timeout", 300),
-        auto_fix_ports=arg_bool(ns, "auto_fix_ports"),
-    )
-
-
-def _parse_pull(ns: argparse.Namespace) -> PullOptions:
-    return PullOptions(targets=arg_strs(ns, "targets"), dry_run=arg_bool(ns, "dry_run"))
-
-
-def _parse_clean(ns: argparse.Namespace) -> CleanOptions:
-    return CleanOptions(yes=arg_bool(ns, "yes"), dry_run=arg_bool(ns, "dry_run"))
-
-
-def _parse_rotate_secret(ns: argparse.Namespace) -> RotateSecretOptions:
-    return RotateSecretOptions(
-        service=arg_str(ns, "service"),
-        new_password=arg_str(ns, "new_password"),
-        old_password=arg_str(ns, "old_password"),
-        wait_timeout=arg_int(ns, "wait_timeout", 300),
-        dry_run=arg_bool(ns, "dry_run"),
-    )
-
-
-def _parse_urls(ns: argparse.Namespace) -> UrlsOptions:
-    return UrlsOptions(targets=arg_strs(ns, "targets"), show_all=arg_bool(ns, "all"))
-
-
-def _parse_logs(ns: argparse.Namespace) -> LogsOptions:
-    return LogsOptions(
-        service=arg_str(ns, "service"),
-        follow=arg_bool(ns, "follow"),
-        tail=arg_int_opt(ns, "tail"),
-    )
-
-
-def _parse_exec(ns: argparse.Namespace) -> ExecOptions:
-    return ExecOptions(service=arg_str(ns, "service"), cmd=arg_strs(ns, "cmd"))
-
-
-def _parse_doctor(ns: argparse.Namespace) -> DoctorOptions:
-    return DoctorOptions(fix_ports=arg_bool(ns, "fix_ports"))
-
-
-def _parse_diff(ns: argparse.Namespace) -> DiffOptions:
-    return DiffOptions(targets=arg_strs(ns, "targets"))
-
-
-def _parse_compose(ns: argparse.Namespace) -> ComposeOptions:
-    return ComposeOptions(args=arg_strs(ns, "args"))
-
-
-def _parse_empty(_ns: argparse.Namespace) -> EmptyOptions:
-    return EmptyOptions()
-
-
 # ==================== 命令执行 ====================
 
 
-def _run_init(ctx: AppContext, opts: InitOptions, io: IoOptions) -> CommandResult:
-    _ = io
+def _run_init(ctx: AppContext, ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
     res = (
         secrets.write_example(ctx)
-        if opts.example
-        else secrets.init_env(ctx, force=opts.force, rotate_secrets=opts.rotate_secrets)
+        if arg_bool(ns, "example")
+        else secrets.init_env(
+            ctx, force=arg_bool(ns, "force"), rotate_secrets=arg_bool(ns, "rotate_secrets")
+        )
     )
     return CommandResult(data=asdict(res), text=render_init(res))
 
 
-def _run_up(ctx: AppContext, opts: UpOptions, io: IoOptions) -> CommandResult:
+def _run_up(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
+    dry_run = arg_bool(ns, "dry_run")
     res = lifecycle.up(
         ctx,
-        opts.targets,
-        force=opts.force,
-        dry_run=opts.dry_run,
-        timeout=opts.wait_timeout,
-        auto_fix_ports=opts.auto_fix_ports,
-        on_event=make_on_event(io, opts.dry_run),
+        arg_strs(ns, "targets"),
+        force=arg_bool(ns, "force"),
+        dry_run=dry_run,
+        timeout=arg_int(ns, "wait_timeout", 300),
+        auto_fix_ports=arg_bool(ns, "auto_fix_ports"),
+        on_event=make_on_event(io, dry_run),
     )
     return CommandResult(data=res, text=plan_summary("up", res))
 
 
 def _run_teardown(
-    name: str, ctx: AppContext, opts: TeardownOptions, io: IoOptions
+    name: str, ctx: AppContext, ns: argparse.Namespace, io: IoOptions
 ) -> CommandResult:
     fn = lifecycle.down if name == "down" else lifecycle.stop
+    dry_run = arg_bool(ns, "dry_run")
     res = fn(
         ctx,
-        opts.targets,
-        force=opts.force,
-        dry_run=opts.dry_run,
-        on_event=make_on_event(io, opts.dry_run),
+        arg_strs(ns, "targets"),
+        force=arg_bool(ns, "force"),
+        dry_run=dry_run,
+        on_event=make_on_event(io, dry_run),
     )
     return CommandResult(data=res, text=plan_summary(name, res))
 
 
-def _run_down(ctx: AppContext, opts: TeardownOptions, io: IoOptions) -> CommandResult:
-    return _run_teardown("down", ctx, opts, io)
+def _run_down(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
+    return _run_teardown("down", ctx, ns, io)
 
 
-def _run_stop(ctx: AppContext, opts: TeardownOptions, io: IoOptions) -> CommandResult:
-    return _run_teardown("stop", ctx, opts, io)
+def _run_stop(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
+    return _run_teardown("stop", ctx, ns, io)
 
 
-def _run_restart(ctx: AppContext, opts: RestartOptions, io: IoOptions) -> CommandResult:
+def _run_restart(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
+    dry_run = arg_bool(ns, "dry_run")
     res = lifecycle.restart(
         ctx,
-        opts.services,
-        recreate=opts.recreate,
-        timeout=opts.wait_timeout,
-        dry_run=opts.dry_run,
-        force=opts.force,
-        auto_fix_ports=opts.auto_fix_ports,
-        on_event=make_on_event(io, opts.dry_run),
+        arg_strs(ns, "services"),
+        recreate=arg_bool(ns, "recreate"),
+        timeout=arg_int(ns, "wait_timeout", 300),
+        dry_run=dry_run,
+        force=arg_bool(ns, "force"),
+        auto_fix_ports=arg_bool(ns, "auto_fix_ports"),
+        on_event=make_on_event(io, dry_run),
     )
     return CommandResult(data=res, text=plan_summary("restart", res))
 
 
-def _run_pull(ctx: AppContext, opts: PullOptions, io: IoOptions) -> CommandResult:
+def _run_pull(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
+    dry_run = arg_bool(ns, "dry_run")
     res = lifecycle.pull(
-        ctx, opts.targets, dry_run=opts.dry_run, on_event=make_on_event(io, opts.dry_run)
+        ctx, arg_strs(ns, "targets"), dry_run=dry_run, on_event=make_on_event(io, dry_run)
     )
     return CommandResult(data=res, text=plan_summary("pull", res))
 
 
-def _confirm_clean(opts: CleanOptions, io: IoOptions) -> bool:
-    if opts.yes or opts.dry_run:
+def _confirm_clean(ns: argparse.Namespace, io: IoOptions) -> bool:
+    yes = arg_bool(ns, "yes")
+    dry_run = arg_bool(ns, "dry_run")
+    if yes or dry_run:
         return True
-    interactive_text = io.fmt == "text" and io.stream != "jsonl"
+    interactive_text = io.fmt == "text"
     if not interactive_text and io.confirm is None:
         raise UsageError("非交互模式下执行 clean 必须显式传入 --yes（或使用 --dry-run）")
     if interactive_text:
@@ -275,66 +160,62 @@ def _confirm_clean(opts: CleanOptions, io: IoOptions) -> bool:
     return ans.strip() == "yes"
 
 
-def _run_clean(ctx: AppContext, opts: CleanOptions, io: IoOptions) -> CommandResult:
-    if not _confirm_clean(opts, io):
+def _run_clean(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
+    if not _confirm_clean(ns, io):
         return CommandResult(
             data={"cancelled": True, "message": "已取消"},
             text="已取消",
             error={"code": "cancelled", "message": "已取消"},
             exit_code=1,
         )
-    res = lifecycle.clean(ctx, dry_run=opts.dry_run, on_event=make_on_event(io, opts.dry_run))
+    dry_run = arg_bool(ns, "dry_run")
+    res = lifecycle.clean(ctx, dry_run=dry_run, on_event=make_on_event(io, dry_run))
     return CommandResult(data=res, text=plan_summary("clean", res))
 
 
 def _run_rotate_secret(
-    ctx: AppContext, opts: RotateSecretOptions, io: IoOptions
+    ctx: AppContext, ns: argparse.Namespace, io: IoOptions
 ) -> CommandResult:
+    dry_run = arg_bool(ns, "dry_run")
     res = rotation.rotate_secret(
         ctx,
-        opts.service,
-        new_password=opts.new_password,
-        old_password=opts.old_password,
-        timeout=opts.wait_timeout,
-        dry_run=opts.dry_run,
-        on_event=make_on_event(io, opts.dry_run),
+        arg_str(ns, "service"),
+        new_password=arg_str(ns, "new_password"),
+        old_password=arg_str(ns, "old_password"),
+        timeout=arg_int(ns, "wait_timeout", 300),
+        dry_run=dry_run,
+        on_event=make_on_event(io, dry_run),
     )
     return CommandResult(data=asdict(res), text=render_rotation(res))
 
 
-def _run_ps(ctx: AppContext, _opts: EmptyOptions, io: IoOptions) -> CommandResult:
-    _ = io
+def _run_ps(ctx: AppContext, _ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
     rows = query.get_ps(ctx)
     return CommandResult(data=rows, text=render_ps(rows))
 
 
-def _run_urls(ctx: AppContext, opts: UrlsOptions, io: IoOptions) -> CommandResult:
-    _ = io
-    rows = query.get_urls(ctx, opts.targets, show_all=opts.show_all)
+def _run_urls(ctx: AppContext, ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
+    rows = query.get_urls(ctx, arg_strs(ns, "targets"), show_all=arg_bool(ns, "all"))
     return CommandResult(data=rows, text=render_urls(rows))
 
 
-def _run_versions(ctx: AppContext, _opts: EmptyOptions, io: IoOptions) -> CommandResult:
-    _ = io
+def _run_versions(ctx: AppContext, _ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
     rows = query.get_versions(ctx)
     return CommandResult(data=rows, text=render_versions(rows))
 
 
-def _run_env(ctx: AppContext, _opts: EmptyOptions, io: IoOptions) -> CommandResult:
-    _ = io
+def _run_env(ctx: AppContext, _ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
     rows = query.get_env_vars(ctx)
     return CommandResult(data=rows, text=render_env(rows))
 
 
-def _run_diff(ctx: AppContext, opts: DiffOptions, io: IoOptions) -> CommandResult:
-    _ = io
-    rows = query.get_diff(ctx, opts.targets)
+def _run_diff(ctx: AppContext, ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
+    rows = query.get_diff(ctx, arg_strs(ns, "targets"))
     return CommandResult(data=rows, text=render_diff(rows))
 
 
-def _run_doctor(ctx: AppContext, opts: DoctorOptions, io: IoOptions) -> CommandResult:
-    _ = io
-    outcome = run_doctor_outcome(ctx, fix_ports=opts.fix_ports)
+def _run_doctor(ctx: AppContext, ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
+    outcome = run_doctor_outcome(ctx, fix_ports=arg_bool(ns, "fix_ports"))
     summary = outcome.summary
     error: dict[str, object] | None = (
         {"code": "doctor_failed", "message": f"体检发现 {summary['fail']} 项阻断问题"}
@@ -358,26 +239,26 @@ def _run_doctor(ctx: AppContext, opts: DoctorOptions, io: IoOptions) -> CommandR
     )
 
 
-def _run_exec(ctx: AppContext, opts: ExecOptions, io: IoOptions) -> CommandResult:
-    rc = lifecycle.exec_service(ctx, opts.service, opts.cmd, tty=io.tty)
+def _run_exec(ctx: AppContext, ns: argparse.Namespace, io: IoOptions) -> CommandResult:
+    service = arg_str(ns, "service")
+    rc = lifecycle.exec_service(ctx, service, arg_strs(ns, "cmd"), tty=io.tty)
     hint = (
-        f"提示：{opts.service} 可能未运行，或容器内命令退出码为 {rc}（先 ./dev ps 检查）"
+        f"提示：{service} 可能未运行，或容器内命令退出码为 {rc}（先 ./dev ps 检查）"
         if rc != 0
         else ""
     )
     return CommandResult(exit_code=rc, text=hint, passthrough=True)
 
 
-def _run_logs(ctx: AppContext, opts: LogsOptions, io: IoOptions) -> CommandResult:
-    _ = io
-    rc = lifecycle.logs(ctx, opts.service, follow=opts.follow, tail=opts.tail)
-    hint = f"提示：{opts.service} 可能未运行（先 ./dev ps 检查）" if rc != 0 else ""
+def _run_logs(ctx: AppContext, ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
+    service = arg_str(ns, "service")
+    rc = lifecycle.logs(ctx, service, follow=arg_bool(ns, "follow"), tail=arg_int_opt(ns, "tail"))
+    hint = f"提示：{service} 可能未运行（先 ./dev ps 检查）" if rc != 0 else ""
     return CommandResult(exit_code=rc, text=hint, passthrough=True)
 
 
-def _run_compose(ctx: AppContext, opts: ComposeOptions, io: IoOptions) -> CommandResult:
-    _ = io
-    rc = lifecycle.passthrough_compose(ctx, strip_sep(opts.args))
+def _run_compose(ctx: AppContext, ns: argparse.Namespace, _io: IoOptions) -> CommandResult:
+    rc = lifecycle.passthrough_compose(ctx, strip_sep(arg_strs(ns, "args")))
     return CommandResult(exit_code=rc, passthrough=True)
 
 
@@ -494,143 +375,23 @@ def _configure_compose(p: argparse.ArgumentParser) -> None:
 
 
 COMMANDS: tuple[CommandSpec, ...] = (
-    CommandSpec(
-        name="init",
-        help="生成 .env（随机密钥，权限 0600）或同步 .env.example",
-        configure=_configure_init,
-        parse=_parse_init,
-        run=_run_init,
-        validate=_validate_init,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="up",
-        help="启动服务（默认栈 / 服务名 / 分组名）",
-        configure=_configure_up,
-        parse=_parse_up,
-        run=_run_up,
-        validate=_validate_wait_timeout,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="down",
-        help="停止并移除容器（无参数=全部；不删卷；不连带依赖）",
-        configure=_configure_down,
-        parse=_parse_teardown,
-        run=_run_down,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="stop",
-        help="只停止不删除（无参数=全部；不连带依赖）",
-        configure=_configure_stop,
-        parse=_parse_teardown,
-        run=_run_stop,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="restart",
-        help="重启指定服务或分组（改 .env/镜像请用 --recreate 或 up）",
-        configure=_configure_restart,
-        parse=_parse_restart,
-        run=_run_restart,
-        validate=_validate_restart,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="ps",
-        help="查看全部项目容器状态与配置漂移（含未创建/已停止）",
-        configure=_configure_noop,
-        parse=_parse_empty,
-        run=_run_ps,
-    ),
-    CommandSpec(
-        name="urls",
-        help="打印访问地址（默认只显示运行中服务，端口取容器实际绑定）",
-        configure=_configure_urls,
-        parse=_parse_urls,
-        run=_run_urls,
-    ),
-    CommandSpec(
-        name="logs",
-        help="查看单个服务日志（无超时、不重试）",
-        configure=_configure_logs,
-        parse=_parse_logs,
-        run=_run_logs,
-        validate=_validate_logs,
-        output_flags=False,
-    ),
-    CommandSpec(
-        name="pull",
-        help="拉取镜像（缺省为全部服务）",
-        configure=_configure_pull,
-        parse=_parse_pull,
-        run=_run_pull,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="clean",
-        help="删除全部容器、网络与数据卷（不可逆）",
-        configure=_configure_clean,
-        parse=_parse_clean,
-        run=_run_clean,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="exec",
-        help="在容器内执行命令（透传容器命令退出码）",
-        configure=_configure_exec,
-        parse=_parse_exec,
-        run=_run_exec,
-        validate=_validate_exec,
-        output_flags=False,
-    ),
-    CommandSpec(
-        name="doctor",
-        help="环境体检：密钥/端口/内存/一致性/运行中凭据一致性（默认只读）",
-        configure=_configure_doctor,
-        parse=_parse_doctor,
-        run=_run_doctor,
-    ),
-    CommandSpec(
-        name="rotate-secret",
-        help="在线轮换服务密码：库内改密 → 写 .env → 重建 → 验证（失败自动回滚）",
-        configure=_configure_rotate_secret,
-        parse=_parse_rotate_secret,
-        run=_run_rotate_secret,
-        validate=_validate_rotate_secret,
-        streamable=True,
-    ),
-    CommandSpec(
-        name="diff",
-        help="三维漂移对比（配置 hash/端口 + 镜像 ID + 运行健康）",
-        configure=_configure_diff,
-        parse=_parse_diff,
-        run=_run_diff,
-    ),
-    CommandSpec(
-        name="env",
-        help="列出全部已声明变量（密钥脱敏、当前有效值与来源）",
-        configure=_configure_noop,
-        parse=_parse_empty,
-        run=_run_env,
-    ),
-    CommandSpec(
-        name="versions",
-        help="列出服务镜像与版本",
-        configure=_configure_noop,
-        parse=_parse_empty,
-        run=_run_versions,
-    ),
-    CommandSpec(
-        name="compose",
-        help="逃生口：透传任意 docker compose 参数（无超时、不重试）",
-        configure=_configure_compose,
-        parse=_parse_compose,
-        run=_run_compose,
-        validate=_validate_compose,
-        output_flags=False,
-    ),
+    CommandSpec("init", "生成 .env（随机密钥，权限 0600）或同步 .env.example", _configure_init, _run_init, _validate_init),
+    CommandSpec("up", "启动服务（默认栈 / 服务名 / 分组名）", _configure_up, _run_up, _validate_wait_timeout),
+    CommandSpec("down", "停止并移除容器（无参数=全部；不删卷；不连带依赖）", _configure_down, _run_down),
+    CommandSpec("stop", "只停止不删除（无参数=全部；不连带依赖）", _configure_stop, _run_stop),
+    CommandSpec("restart", "重启指定服务或分组（改 .env/镜像请用 --recreate 或 up）", _configure_restart, _run_restart, _validate_restart),
+    CommandSpec("ps", "查看全部项目容器状态与配置漂移（含未创建/已停止）", _configure_noop, _run_ps),
+    CommandSpec("urls", "打印访问地址（默认只显示运行中服务，端口取容器实际绑定）", _configure_urls, _run_urls),
+    CommandSpec("logs", "查看单个服务日志（无超时、不重试）", _configure_logs, _run_logs, passthrough=True),
+    CommandSpec("pull", "拉取镜像（缺省为全部服务）", _configure_pull, _run_pull),
+    CommandSpec("clean", "删除全部容器、网络与数据卷（不可逆）", _configure_clean, _run_clean),
+    CommandSpec("exec", "在容器内执行命令（透传容器命令退出码）", _configure_exec, _run_exec, passthrough=True),
+    CommandSpec("doctor", "环境体检：密钥/端口/内存/一致性/运行中凭据一致性（默认只读）", _configure_doctor, _run_doctor),
+    CommandSpec("rotate-secret", "在线轮换服务密码：库内改密 → 写 .env → 重建 → 验证（失败自动回滚）", _configure_rotate_secret, _run_rotate_secret, _validate_rotate_secret),
+    CommandSpec("diff", "三维漂移对比（配置 hash/端口 + 镜像 ID + 运行健康）", _configure_diff, _run_diff),
+    CommandSpec("env", "列出全部已声明变量（密钥脱敏、当前有效值与来源）", _configure_noop, _run_env),
+    CommandSpec("versions", "列出服务镜像与版本", _configure_noop, _run_versions),
+    CommandSpec("compose", "逃生口：透传任意 docker compose 参数（无超时、不重试）", _configure_compose, _run_compose, passthrough=True),
 )
 
 COMMANDS_BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in COMMANDS}

@@ -1,4 +1,4 @@
-"""CLI 契约测试：JSON Envelope、--stream jsonl NDJSON、四态错误报告、退出码 0-6 与密钥零泄漏。"""
+"""CLI 契约测试：JSON Envelope、四态错误报告、退出码 0-6 与密钥零泄漏。"""
 
 from __future__ import annotations
 
@@ -262,49 +262,13 @@ class EnvelopeTests(unittest.TestCase):
         self.assertTrue(_load(out2)["ok"])
 
 
-class StreamAndNewCommandCliTests(unittest.TestCase):
-    def test_stream_jsonl_success_ndjson_lines_and_final_result_envelope(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            vals = {"MYSQL_ROOT_PASSWORD": "StrongPass999abCdEf"}
-            ctx, comp, *_ = make_ctx(Path(d), settings=make_settings(vals))
-            comp.emit_output = "mysql healthy line"
-            rc, out, err = _run(["up", "mysql", "--stream", "jsonl"], ctx)
-            self.assertEqual(rc, 0, err)
-            raw_lines = out.strip().splitlines()
-            self.assertGreater(len(raw_lines), 2)
-            parsed = [_load(line) for line in raw_lines]  # 每行独立合法 JSON（NDJSON）
-            types = [p.get("type") for p in parsed]
-            self.assertEqual(types[0], "step_started")
-            self.assertIn("output_line", types)
-            self.assertIn("step_finished", types)
-            self.assertEqual(types[-1], "result")
-            last = parsed[-1]
-            self.assertTrue(last["ok"])
-            self.assertEqual(last["command"], "up")
-            self.assertEqual(set(last), {"type", "ok", "command", "data", "error"})
-
-    def test_stream_jsonl_failure_and_timeout_still_ends_with_valid_result_line(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            vals = {"MYSQL_ROOT_PASSWORD": "StrongPass999abCdEf"}
-            ctx, comp, *_ = make_ctx(Path(d), settings=make_settings(vals))
-            comp.next_rc = 19
-            rc, out, _ = _run(["up", "mysql", "--stream", "jsonl"], ctx)
-            self.assertEqual(rc, 5)
-            lines = [_load(line) for line in out.strip().splitlines()]
-            self.assertTrue(all(isinstance(p.get("type"), str) for p in lines[:-1]))
-            last = lines[-1]
-            self.assertEqual(last["type"], "result")
-            self.assertFalse(last["ok"])
-            self.assertEqual(_obj(last["error"])["status"], "failed")
-            self.assertEqual(_obj(last["data"])["status"], "failed")
-
-            comp.next_rc = 0
-            comp.next_timed_out = True
-            rc2, out2, _ = _run(["up", "mysql", "--stream", "jsonl"], ctx)
-            self.assertEqual(rc2, 5)
-            last2 = _load(out2.strip().splitlines()[-1])
-            self.assertEqual(last2["type"], "result")
-            self.assertEqual(_obj(last2["error"])["status"], "unknown")
+class CommandCliTests(unittest.TestCase):
+    def test_stream_flag_is_rejected_as_usage_error(self) -> None:
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(["up", "mysql", "--stream", "jsonl"], ctx_factory=lambda _r: self.fail("no ctx"))
+        self.assertEqual(rc, 2)
+        self.assertIn("--stream", err.getvalue())
 
     def test_text_mode_streams_progress_to_stderr_and_summary_to_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -317,7 +281,7 @@ class StreamAndNewCommandCliTests(unittest.TestCase):
             self.assertIn("live progress line", err)
             self.assertIn("已启动", out)
 
-    def test_rotate_secret_cli_dry_run_and_stream_rotation(self) -> None:
+    def test_rotate_secret_cli_dry_run_and_rotation(self) -> None:
         from devinfra.domain.models import ContainerInfo
 
         with tempfile.TemporaryDirectory() as d:
@@ -348,12 +312,9 @@ class StreamAndNewCommandCliTests(unittest.TestCase):
             self.assertTrue(_arr(data["steps"]))
             self.assertIn(old_pw, ctx.env_store.read_text())
 
-            rc2, out2, _ = _run(["rotate-secret", "mysql", "--stream", "jsonl"], ctx)
+            rc2, out2, _ = _run(["rotate-secret", "mysql"], ctx)
             self.assertEqual(rc2, 0)
-            last = _load(out2.strip().splitlines()[-1])
-            self.assertEqual(last["type"], "result")
-            self.assertTrue(last["ok"])
-            self.assertTrue(_arr(_obj(last["data"])["steps"]))
+            self.assertIn("已在线轮换", out2)
             text_after = ctx.env_store.read_text()
             self.assertNotIn(old_pw, text_after)
 

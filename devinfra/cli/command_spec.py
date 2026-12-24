@@ -11,7 +11,6 @@ from typing import cast
 from ..app.context import AppContext
 from ..app.lifecycle import EventCallback
 from ..domain.planner import ExecutionEvent, OutputLine, StepStarted
-from .render import to_json_compact
 
 ConfirmFn = Callable[[str], str]
 
@@ -19,7 +18,6 @@ ConfirmFn = Callable[[str], str]
 @dataclass(frozen=True)
 class IoOptions:
     fmt: str
-    stream: str | None = None
     tty: bool = True
     confirm: ConfirmFn | None = None
 
@@ -33,8 +31,7 @@ class CommandResult:
     passthrough: bool = False
 
 
-ParseFn = Callable[[argparse.Namespace], object]
-RunFn = Callable[[AppContext, object, IoOptions], CommandResult]
+RunFn = Callable[[AppContext, argparse.Namespace, IoOptions], CommandResult]
 ValidateFn = Callable[[argparse.Namespace], None]
 ConfigureFn = Callable[[argparse.ArgumentParser], None]
 
@@ -46,12 +43,7 @@ class CommandSpec:
     configure: ConfigureFn
     run: RunFn
     validate: ValidateFn | None = None
-    output_flags: bool = True
-    streamable: bool = False
-    parse: ParseFn | None = None
-
-    def options(self, ns: argparse.Namespace) -> object:
-        return self.parse(ns) if self.parse is not None else ns
+    passthrough: bool = False
 
 
 # ==================== 公共参数辅助 ====================
@@ -66,16 +58,6 @@ def add_output_flags(p: argparse.ArgumentParser) -> None:
         help="输出格式：text 或 json（成功与失败统一 Envelope）",
     )
     p.add_argument("--json", dest="sub_json", action="store_true", help="等价于 --output json")
-
-
-def add_mutate_flags(p: argparse.ArgumentParser) -> None:
-    add_output_flags(p)
-    p.add_argument(
-        "--stream",
-        choices=("jsonl",),
-        default=None,
-        help="以 NDJSON 流式输出执行事件（每行一个 JSON，最后一行为 type=result 结果 Envelope）",
-    )
 
 
 def arg_bool(ns: argparse.Namespace, key: str) -> bool:
@@ -111,34 +93,6 @@ def strip_sep(values: tuple[str, ...]) -> tuple[str, ...]:
 # ==================== 流式事件输出 ====================
 
 
-def _emit_event_jsonl(ev: ExecutionEvent) -> None:
-    if isinstance(ev, StepStarted):
-        payload: dict[str, object] = {
-            "type": "step_started",
-            "index": ev.index,
-            "total": ev.total,
-            "action": ev.action,
-            "argv": list(ev.argv),
-        }
-    elif isinstance(ev, OutputLine):
-        payload = {
-            "type": "output_line",
-            "index": ev.index,
-            "stream": ev.stream,
-            "line": ev.line,
-        }
-    else:
-        payload = {
-            "type": "step_finished",
-            "index": ev.index,
-            "action": ev.action,
-            "returncode": ev.returncode,
-            "status": ev.status,
-            "duration_ms": ev.duration_ms,
-        }
-    print(to_json_compact(payload), flush=True)
-
-
 def _make_text_event_handler() -> EventCallback:
     """文本模式实时进度写到 stderr：stdout 保持最终结果文本干净可重定向。"""
 
@@ -158,10 +112,6 @@ def _make_text_event_handler() -> EventCallback:
 
 
 def make_on_event(io: IoOptions, dry_run: bool) -> EventCallback | None:
-    if dry_run:
+    if dry_run or io.fmt == "json":
         return None
-    if io.stream == "jsonl":
-        return _emit_event_jsonl
-    if io.fmt != "json":
-        return _make_text_event_handler()
-    return None
+    return _make_text_event_handler()
