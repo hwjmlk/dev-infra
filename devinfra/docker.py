@@ -96,19 +96,28 @@ def clear_config_cache() -> None:
     _config_cache.clear()
 
 
-def compose_config(*, raw: bool = False) -> dict[str, Any]:
-    """读取全 profile 的 compose 配置 JSON（raw=True 时不插值，不依赖 .env 值）。
+def _run_read(argv: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+    """只读 config 读取：非法 host 时用 SAFE_HOST_OVERRIDES 降级重读一次。
 
-    仅在只读场景对非法 host（如 BIND_ADDR=localhost）用 SAFE_HOST_OVERRIDES 重读一次。
+    仅供只读命令使用；变更命令（up/stop/exec）绝不自动重试，避免非幂等操作执行两次。
     """
-    if raw in _config_cache:
-        return _config_cache[raw]
-    base = compose_base(["*"]) + ["config"]
-    argv = base + (["--no-interpolate"] if raw else []) + ["--format", "json"]
-    proc = run(argv, timeout=60)
+    proc = run(argv, timeout=timeout)
     if proc.returncode != 0 and "invalid ip address" in proc.stderr.lower():
         fallback = {k: v for k, v in SAFE_HOST_OVERRIDES.items() if k not in os.environ}
-        proc = run(argv, timeout=60, extra_env=fallback)
+        if fallback:
+            proc = run(argv, timeout=timeout, extra_env=fallback)
+    return proc
+
+
+def compose_config(*, raw: bool = False) -> dict[str, Any]:
+    """读取全 profile 的 compose 配置 JSON（raw=True 时不插值，不依赖 .env 值）。"""
+    if raw in _config_cache:
+        return _config_cache[raw]
+    argv = compose_base(["*"]) + ["config"]
+    if raw:
+        argv.append("--no-interpolate")
+    argv += ["--format", "json"]
+    proc = _run_read(argv, timeout=60)
     if proc.returncode != 0:
         raise DevError(
             f"docker compose config 失败：\n{proc.stderr.strip() or proc.stdout.strip()}"
@@ -123,11 +132,7 @@ def compose_config(*, raw: bool = False) -> dict[str, Any]:
 
 def compose_env() -> dict[str, str]:
     """`docker compose config --environment` 插值后的有效环境变量（含 .env 与进程环境）。"""
-    argv = compose_base(["*"]) + ["config", "--environment"]
-    proc = run(argv, timeout=30)
-    if proc.returncode != 0 and "invalid ip address" in proc.stderr.lower():
-        fallback = {k: v for k, v in SAFE_HOST_OVERRIDES.items() if k not in os.environ}
-        proc = run(argv, timeout=30, extra_env=fallback)
+    proc = _run_read(compose_base(["*"]) + ["config", "--environment"], timeout=30)
     if proc.returncode != 0:
         raise DevError(f"无法读取 compose 环境变量：{proc.stderr.strip()}")
     out: dict[str, str] = {}
@@ -164,8 +169,8 @@ def docker_mem_total() -> int | None:
         return None
 
 
-def docker_port_owners() -> dict[int, str]:
-    """宿主机已发布端口 -> 占用它的 Docker 容器描述。"""
+def published_ports() -> list[tuple[int, str, str]]:
+    """运行中容器已发布的端口映射：(宿主端口, 容器名, compose 项目标签)。"""
     proc = run(
         [
             "docker",
@@ -175,16 +180,15 @@ def docker_port_owners() -> dict[int, str]:
         ],
         timeout=15,
     )
-    owners: dict[int, str] = {}
+    out: list[tuple[int, str, str]] = []
     if proc.returncode != 0:
-        return owners
+        return out
     for line in proc.stdout.splitlines():
         ports_str, _, rest = line.partition("\t")
         name, _, project = rest.partition("\t")
-        desc = f"Docker 容器 {name}" + (f"（项目 {project}）" if project else "")
         for m in _PORT_MAP_RE.finditer(ports_str):
-            owners.setdefault(int(m.group(1)), desc)
-    return owners
+            out.append((int(m.group(1)), name, project))
+    return out
 
 
 def project_containers() -> dict[str, dict[str, str]]:
@@ -247,14 +251,8 @@ def host_resolvable(host: str) -> bool:
         return False
 
 
-def image_volumes(image: str) -> list[str]:
-    """本地已拉取镜像声明的 VOLUME 路径；镜像未拉取时返回空列表（绝不触发 pull）。"""
-    proc = run(
-        ["docker", "image", "inspect", image, "--format", "{{json .Config.Volumes}}"], timeout=10
-    )
-    if proc.returncode != 0:
-        return []
-    raw = proc.stdout.strip()
+def _parse_image_volumes_json(raw: str) -> list[str]:
+    raw = raw.strip()
     if not raw or raw == "null":
         return []
     try:
@@ -262,6 +260,32 @@ def image_volumes(image: str) -> list[str]:
     except json.JSONDecodeError:
         return []
     return sorted(str(k) for k in data) if isinstance(data, dict) else []
+
+
+def image_volumes(image: str) -> list[str]:
+    """本地已拉取镜像声明的 VOLUME 路径；镜像未拉取时返回空列表（绝不触发 pull）。"""
+    proc = run(
+        ["docker", "image", "inspect", image, "--format", "{{json .Config.Volumes}}"], timeout=10
+    )
+    return _parse_image_volumes_json(proc.stdout) if proc.returncode == 0 else []
+
+
+def image_volumes_batch(refs: list[str]) -> dict[str, list[str]]:
+    """批量读取镜像 VOLUME：一次 docker image inspect 代替逐镜像调用。
+
+    docker inspect 的输出顺序与输入 refs 一一对应；只要有一个镜像未拉取，整批会失败，
+    此时回退逐个 inspect（未拉取者返回空列表，绝不触发 pull）。
+    """
+    uniq = list(dict.fromkeys(r for r in refs if r))
+    if not uniq:
+        return {}
+    proc = run(
+        ["docker", "image", "inspect", *uniq, "--format", "{{json .Config.Volumes}}"], timeout=20
+    )
+    lines = proc.stdout.splitlines()
+    if proc.returncode == 0 and len(lines) == len(uniq):
+        return {ref: _parse_image_volumes_json(line) for ref, line in zip(uniq, lines)}
+    return {ref: image_volumes(ref) for ref in uniq}
 
 
 def mysql_auth_ok(container_name: str, password: str) -> bool | None:

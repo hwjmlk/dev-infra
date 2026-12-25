@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,10 @@ class CliContractTest(unittest.TestCase):
     def test_rotate_without_force_returns_usage_code_2(self) -> None:
         with patch("sys.stderr", new=io.StringIO()):
             self.assertEqual(main(["init", "--rotate"]), 2)
+
+    def test_restart_force_without_recreate_returns_usage_code_2(self) -> None:
+        with patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(main(["restart", "--force"]), 2)
 
     def test_clean_non_interactive_without_yes_refuses(self) -> None:
         with patch("sys.stdin") as fake_stdin, patch("sys.stderr", new=io.StringIO()):
@@ -44,6 +49,36 @@ class PureDockerHelpersTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--profile") + 1], "mq")
         self.assertEqual(docker.format_mem(1024**3), "1g")
         self.assertEqual(docker.format_mem(256 * 1024**2), "256m")
+
+
+class ImageVolumesBatchTest(unittest.TestCase):
+    def test_single_inspect_when_all_images_present(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            out = '{"/var/lib/mysql":{}}\n{"/data":{}}\n'
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        with patch.object(docker, "run", side_effect=fake_run):
+            got = docker.image_volumes_batch(["img-a", "img-b", "", "img-a"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(got, {"img-a": ["/var/lib/mysql"], "img-b": ["/data"]})
+
+    def test_falls_back_to_per_image_inspect_on_batch_failure(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            if len(argv) > 6:  # 批量调用
+                return subprocess.CompletedProcess(argv, 1, "", "No such image: img-b")
+            out = '{"/data":{}}\n' if argv[3] == "img-a" else "null\n"
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        with patch.object(docker, "run", side_effect=fake_run):
+            got = docker.image_volumes_batch(["img-a", "img-b"])
+        self.assertEqual(len(calls), 3)  # 1 次批量 + 2 次逐个
+        self.assertEqual(got, {"img-a": ["/data"], "img-b": []})
 
 
 if __name__ == "__main__":

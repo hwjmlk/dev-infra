@@ -46,7 +46,7 @@ Compose 不擅长的事：**生成强随机密钥、启动前预检/体检、安
 | `./dev up [目标...]` | 预检通过后 `docker compose up -d --wait`。目标可为服务名或分组名（默认 `core`）。`--recreate` 强制重建 |
 | `./dev down [目标...] [--force]` | 不带目标：移除整个项目容器并清理孤儿容器；带目标：先检查反向依赖，再 `stop` + `rm -f` 指定服务。均保留数据卷 |
 | `./dev stop [目标...] [--force]` | 停止容器但不删除；不带目标时停止全部服务 |
-| `./dev restart [目标...] [--recreate]` | 默认直接 `docker compose restart`；加 `--recreate` 则走完整预检 + `up --force-recreate` |
+| `./dev restart [目标...] [--recreate] [--force]` | 默认直接 `docker compose restart`；加 `--recreate` 则走完整预检 + `up --force-recreate`（`--force` 仅配合 `--recreate` 使用，用于跳过端口/内存检查） |
 | `./dev pull [目标...]` | 拉取镜像（默认全部服务） |
 | `./dev ps [-a]` | 透传 `docker compose ps`（含端口映射与健康状况） |
 | `./dev logs <服务> [-f] [--tail N]` | 查看日志，支持 `-f` 持续跟随 |
@@ -108,7 +108,7 @@ docker volume rm dev-infra_mysql-data
 | --- | --- |
 | `0` | 成功（`doctor` 只有 WARN 无 FAIL 也返回 0） |
 | `1` | 预检阻断（含 `doctor` 有 FAIL 项）、配置错误或变更命令失败 |
-| `2` | 参数/用法错误（含 `init --rotate` 未加 `--force`、`exec` 未给命令等）；非交互 `clean` 未加 `--yes` 属于拒绝执行，返回 1 |
+| `2` | 参数/用法错误（含 `init --rotate` 未加 `--force`、`restart --force` 未加 `--recreate`、`exec` 未给命令等）；非交互 `clean` 未加 `--yes` 属于拒绝执行，返回 1 |
 | 其它 | `exec` / `logs` / `compose` 透传子进程的真实退出码 |
 
 ## 项目结构

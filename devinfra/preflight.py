@@ -205,7 +205,11 @@ def check_hosts(
         err = validate_host(name, val)
         if err:
             out.append(Issue("FAIL", err, "删除该变量使用默认值，或改为合法 IPv4/主机名"))
-    if infra_host and (not bind_addr or is_loopback_ip(bind_addr)) and infra_host != "localhost":
+    if (
+        infra_host
+        and (not bind_addr or is_loopback_ip(bind_addr))
+        and not is_loopback_host(infra_host)
+    ):
         out.append(
             Issue(
                 "WARN",
@@ -462,6 +466,33 @@ def host_settings(
     return pick("BIND_ADDR"), pick("INFRA_HOST"), pick("ROCKETMQ_HOST")
 
 
+def docker_owner_map(published: list[tuple[int, str, str]]) -> dict[int, str]:
+    """宿主机端口 -> 占用它的 Docker 容器描述（用于外部占用提示）。"""
+    owners: dict[int, str] = {}
+    for port, cname, proj in published:
+        desc = f"Docker 容器 {cname}" + (f"（项目 {proj}）" if proj else "")
+        owners.setdefault(port, desc)
+    return owners
+
+
+def project_owned_ports(
+    published: list[tuple[int, str, str]],
+    running_map: dict[str, dict[str, str]],
+    project: str,
+) -> dict[int, str]:
+    """精确识别本项目运行中容器占用的端口 -> 服务名。
+
+    项目名必须完全相等（不能用子串包含），否则 dev-infra-smoke 等前缀相同的项目会被误判为本项目，
+    导致真实的外部端口冲突被跳过。
+    """
+    names = {info["name"]: svc for svc, info in running_map.items()}
+    owned: dict[int, str] = {}
+    for port, cname, proj in published:
+        if proj == project:
+            owned[port] = names.get(cname, "其他服务")
+    return owned
+
+
 def external_busy_ports(
     candidate_ports: set[int],
     listeners: dict[int, tuple[str, str]] | None,
@@ -603,15 +634,13 @@ def run_checks(
     active = (running_names | set(targets or [])) if strict else running_names
     issues += check_slots(spec.slots, active, strict=strict)
 
-    # 6. 镜像与匿名卷（匿名卷 FAIL 仅针对本次目标或 doctor 的当前未合规配置）
-    vol_scope = scope
-    issues += check_images({s: str(cfg[s].get("image", "")) for s in vol_scope if s in cfg})
-    image_vols = {
-        str(cfg[s].get("image", "")): docker.image_volumes(str(cfg[s].get("image", "")))
-        for s in vol_scope
-        if s in cfg
-    }
-    issues += check_anonymous_volumes({s: cfg[s] for s in vol_scope if s in cfg}, image_vols)
+    # 6. 镜像与匿名卷（批量 inspect 一次拿到全部镜像 VOLUME，避免逐服务起子进程）
+    vol_scope = [s for s in scope if s in cfg]
+    imgs = {s: str(cfg[s].get("image", "")) for s in vol_scope}
+    issues += check_images(imgs)
+    issues += check_anonymous_volumes(
+        {s: cfg[s] for s in vol_scope}, docker.image_volumes_batch(list(imgs.values()))
+    )
 
     # 7. 端口与内存（--force 只跳过这两项）
     if not force:
@@ -626,13 +655,9 @@ def run_checks(
                 if pub.isdigit() and target > 0:
                     bindings.append((s, int(pub), hints.get((s, target), "")))
 
-        owned: dict[int, str] = {}
-        docker_owners = docker.docker_port_owners()
-        proj_tag = f"项目 {docker.project_name()}"
-        for port, desc in docker_owners.items():
-            if proj_tag in desc:
-                svc_name = next((n for n, info in running_map.items() if info["name"] in desc), "")
-                owned[port] = svc_name or "其他服务"
+        published = docker.published_ports()
+        docker_owners = docker_owner_map(published)
+        owned = project_owned_ports(published, running_map, docker.project_name())
 
         listeners = docker.port_listeners()
         candidate_ports = {b[1] for b in bindings}

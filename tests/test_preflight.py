@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from devinfra import preflight
 from devinfra.docker import UsageError
-from devinfra.envfile import SecretSpec, SlotSpec
+from devinfra.envfile import SecretSpec, SlotSpec, Spec
 
 FIXTURE = Path(__file__).parent / "fixtures" / "compose_services.json"
 
@@ -94,8 +96,6 @@ class RulesTest(unittest.TestCase):
         self.assertIsNotNone(preflight.validate_bind_addr("localhost"))
 
     def test_required_secrets_from_raw_refs(self) -> None:
-        from devinfra.envfile import Spec
-
         spec = Spec(secrets={"MYSQL_ROOT_PASSWORD": SecretSpec("MYSQL_ROOT_PASSWORD")}, slots={})
         raw = {
             "mysql": {"environment": {"MYSQL_ROOT_PASSWORD": "${MYSQL_ROOT_PASSWORD:-}"}},
@@ -197,6 +197,133 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(
             preflight.check_slots(slots, {"minio", "rustfs"}, strict=False)[0].level, "WARN"
         )
+
+    def test_project_owned_ports_requires_exact_project_name(self) -> None:
+        published = [
+            (6379, "dev-infra-redis-1", "dev-infra"),
+            (6379, "dev-infra-redis-1", "dev-infra"),  # 同一端口 IPv4/IPv6 双条映射
+            (6380, "dev-infra-smoke-redis-1", "dev-infra-smoke"),
+            (6381, "mall-redis", "mall"),
+        ]
+        running = {"redis": {"state": "running", "name": "dev-infra-redis-1"}}
+        # 前缀相同的 dev-infra-smoke 绝不能被当成 dev-infra 自身的端口
+        self.assertEqual(
+            preflight.project_owned_ports(published, running, "dev-infra"), {6379: "redis"}
+        )
+        self.assertEqual(
+            preflight.project_owned_ports(published, {}, "dev-infra"), {6379: "其他服务"}
+        )
+        owners = preflight.docker_owner_map(published)
+        self.assertIn("dev-infra-smoke-redis-1", owners[6380])
+
+    def test_check_hosts_loopback_infra_host_and_exposure(self) -> None:
+        # INFRA_HOST 显式设为 127.0.0.1 且 BIND_ADDR 也是回环时完全自洽，不应误报 WARN
+        self.assertEqual(
+            preflight.check_hosts("127.0.0.1", "127.0.0.1", "", False, strict=True), []
+        )
+        self.assertEqual(
+            preflight.check_hosts("127.0.0.1", "localhost", "", False, strict=True), []
+        )
+        # 局域网暴露场景
+        msgs = [
+            i.message for i in preflight.check_hosts("0.0.0.0", "localhost", "", False, strict=True)
+        ]
+        self.assertTrue(any("INFRA_HOST=localhost" in m for m in msgs))
+        # 显式填了非回环 INFRA_HOST，但 BIND_ADDR 仍是回环
+        msgs2 = [
+            i.message
+            for i in preflight.check_hosts("127.0.0.1", "192.168.1.50", "", False, strict=True)
+        ]
+        self.assertTrue(any("INFRA_HOST=192.168.1.50" in m for m in msgs2))
+
+
+class RunChecksWiringTest(unittest.TestCase):
+    """run_checks 编排测试：直接 patch docker 模块边界函数（纯函数/mock，无业务 Fake 对象）。"""
+
+    def _run(
+        self,
+        *,
+        targets: list[str] | None,
+        strict: bool,
+        force: bool = False,
+        listeners: dict[int, tuple[str, str]] | None = None,
+        running: dict[str, dict[str, str]] | None = None,
+        auth_ok: bool | None = True,
+    ) -> list[preflight.Issue]:
+        spec = Spec(
+            secrets={
+                "MYSQL_ROOT_PASSWORD": SecretSpec("MYSQL_ROOT_PASSWORD"),
+                "REDIS_PASSWORD": SecretSpec("REDIS_PASSWORD"),
+            },
+            slots={},
+        )
+        services = {
+            "mysql": {
+                "image": "mysql:8.4.13",
+                "ports": [{"published": "3306", "target": 3306}],
+                "mem_limit": "1073741824",
+            },
+            "redis": {
+                "image": "redis:8.2.13",
+                "ports": [{"published": "6379", "target": 6379}],
+                "mem_limit": "268435456",
+            },
+        }
+        raw_services = {
+            "mysql": {"environment": {"MYSQL_ROOT_PASSWORD": "${MYSQL_ROOT_PASSWORD:-}"}},
+            "redis": {"environment": {"REDIS_PASSWORD": "${REDIS_PASSWORD:-}"}},
+        }
+        env_values = {
+            "MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1",
+            "REDIS_PASSWORD": "z8W3nB6qP2vM9cX5",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("dummy\n", encoding="utf-8")
+            env_path.chmod(0o600)
+            with (
+                patch.object(preflight, "DOTENV_PATH", env_path),
+                patch.object(preflight, "compose_var_defaults", return_value={}),
+                patch.dict("os.environ", {}, clear=True),
+                patch.multiple(
+                    preflight.docker,
+                    compose_env=lambda: dict(env_values),
+                    docker_mem_total=lambda: 8 * 1024**3,
+                    compose_version=lambda: "2.29.7",
+                    compose_config=lambda raw=False: {
+                        "services": raw_services if raw else services
+                    },
+                    project_containers=lambda: running or {},
+                    image_volumes_batch=lambda refs: {},
+                    published_ports=lambda: [],
+                    port_listeners=lambda: listeners or {},
+                    project_name=lambda: "dev-infra",
+                    mysql_auth_ok=lambda cname, pwd: auth_ok,
+                    host_resolvable=lambda h: True,
+                ),
+            ):
+                return preflight.run_checks(spec, targets=targets, strict=strict, force=force)
+
+    def test_up_checks_only_target_secrets_and_force_skips_ports(self) -> None:
+        # targets 仅含 mysql：即使 REDIS_PASSWORD 缺失也不应阻断
+        spec_issues = self._run(targets=["mysql"], strict=True)
+        self.assertEqual(spec_issues, [])
+
+        # 外部进程占用 3306：up 阻断，--force 放行端口检查
+        busy = {3306: ("mysqld", "999")}
+        up_issues = self._run(targets=["mysql"], strict=True, listeners=busy)
+        self.assertTrue(any("3306" in i.message and i.level == "FAIL" for i in up_issues))
+        forced = self._run(targets=["mysql"], strict=True, force=True, listeners=busy)
+        self.assertEqual(forced, [])
+
+    def test_doctor_checks_all_secrets_and_mysql_auth_consistency(self) -> None:
+        running = {"mysql": {"state": "running", "name": "dev-infra-mysql-1"}}
+        ok = self._run(targets=None, strict=False, running=running, auth_ok=True)
+        self.assertEqual(ok, [])
+
+        bad = self._run(targets=None, strict=False, running=running, auth_ok=False)
+        self.assertTrue(any("root 密码" in i.message for i in bad))
+        self.assertTrue(all(i.level != "FAIL" for i in bad))  # 仅 WARN 告警
 
 
 if __name__ == "__main__":

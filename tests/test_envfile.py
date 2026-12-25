@@ -66,7 +66,11 @@ class EnvFileTest(unittest.TestCase):
         )
 
     def test_format_env_value_escapes_dollar_and_quotes(self) -> None:
-        self.assertEqual(envfile.format_env_value('a$b"c\\d'), '"a\\$b\\"c\\\\d"')
+        formatted = envfile.format_env_value('a$b"c\\d')
+        self.assertEqual(formatted, '"a\\$b\\"c\\\\d"')
+        # 解析结果需与写入值一致，且吞掉行内注释（对齐 Compose 双引号转义语义）
+        self.assertEqual(envfile.parse_dotenv_line(f"V={formatted} # 注释"), ("V", 'a$b"c\\d'))
+        self.assertEqual(envfile.parse_dotenv_line(r"V='a\$b'"), ("V", r"a\$b"))
 
     def test_init_preserves_comments_and_existing_keys(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -84,7 +88,6 @@ class EnvFileTest(unittest.TestCase):
             self.assertIn("# 我的注释\nMYSQL_PORT=13306", text)
             self.assertIn('MYSQL_ROOT_PASSWORD="keep-me-existing-secret"', text)
             self.assertIn("REDIS_PASSWORD", generated)
-            self.assertNotIn("rotated-should-be-empty", str(rotated))
             self.assertEqual(rotated, [])
 
             # 不带 --force 拒绝覆盖

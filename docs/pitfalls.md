@@ -10,10 +10,10 @@
 
 ## RocketMQ
 
-- `command` 必须使用官方关键字（`nameserver` / `broker`），不能写 `sh mqbroker`；镜像 ENTRYPOINT
-  按 `$1` 分派，写错会绕过配置加载路径，broker 启动即 exit 255
-  （`ScheduleMessageService.configFilePath` NPE）。
-- broker 需要由模板生成 `broker.conf`，因此用 `bash -c` 包装后 `exec` 镜像内 `mqbroker`。启动脚本
+- namesrv 的 `command` 用官方关键字 `nameserver`；broker 由于需要先从模板生成 `broker.conf`，不能简单
+  传关键字给 ENTRYPOINT，而是用 `bash -c` 包装、显式生成配置后 `exec` 镜像内 `mqbroker`（若写 `sh mqbroker`
+  不带 `-c` 指定配置路径，会因 `ScheduleMessageService.configFilePath` 为空触发 NPE，exit 255）。
+- 启动脚本
   检查 `/home/rocketmq/rocketmq-*` 目录存在，并用 `ROCKETMQ_HOST`（默认 `host.docker.internal`，
   与 `INFRA_HOST` 解耦）生成 `brokerIP1`。
 - `brokerIP1` 不能填容器内网 IP（172.x），否则宿主机客户端连不上（表现为 namesrv 正常、broker

@@ -28,6 +28,7 @@ SPEC_PATH = ROOT / "spec.toml"
 _LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 _URL_SAFE_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
 _DEFAULT_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
+_UNESCAPE = {"n": "\n", "r": "\r", "t": "\t", "$": "$", '"': '"', "\\": "\\"}
 
 WEAK_WORDS = frozenset({"123456", "password", "admin", "root", "secret", "changeme"})
 KNOWN_DEFAULTS = frozenset(
@@ -197,16 +198,34 @@ def generate_secret(spec: SecretSpec) -> str:
 
 
 def parse_dotenv_line(raw: str) -> tuple[str, str]:
-    """解析一行 dotenv（仅标量去引号/去行内 # 注释，不展开变量；非键值行返回 ("", "")）。
+    """解析一行 dotenv（标量去引号/去行内 # 注释，双引号转义对齐 Compose；不展开变量）。
 
-    支持 KEY="val" # 注释、KEY='val'、KEY=val # 注释。真实插值语义由 docker compose config 决定。
+    支持 KEY="val" # 注释、KEY='val'、KEY=val # 注释；非键值行返回 ("", "")。
+    真实插值语义由 docker compose config 决定。
     """
     m = _LINE_RE.match(raw)
     if not m:
         return "", ""
     key, val = m.group(1), m.group(2).strip()
-    if val.startswith(('"', "'")):
-        end = val.find(val[0], 1)
+    if val.startswith('"'):
+        chars: list[str] = []
+        i = 1
+        while i < len(val):
+            ch = val[i]
+            if ch == "\\" and i + 1 < len(val):
+                nxt = val[i + 1]
+                chars.append(_UNESCAPE.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                rest = val[i + 1 :].strip()
+                if not rest or rest.startswith("#"):
+                    return key, "".join(chars)
+                break
+            chars.append(ch)
+            i += 1
+    elif val.startswith("'"):
+        end = val.find("'", 1)
         if end > 0:
             rest = val[end + 1 :].strip()
             if not rest or rest.startswith("#"):
@@ -315,8 +334,7 @@ def write_atomic(path: Path, content: str, mode: int) -> None:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
-        os.replace(tmp, path)
-        os.chmod(path, mode)
+        os.replace(tmp, path)  # inode 未变，fchmod 的 0600/0644 权限随替换直接生效
     except OSError as exc:
         try:
             os.unlink(tmp)

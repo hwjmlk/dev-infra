@@ -7,8 +7,11 @@ import sys
 MIN_PYTHON = (3, 11)
 
 if sys.version_info < MIN_PYTHON:
-    print(f"❌ 需要 Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+，"
-          f"当前 {sys.version.split()[0]}；请安装后重试", file=sys.stderr)
+    print(
+        f"❌ 需要 Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+，"
+        f"当前 {sys.version.split()[0]}；请安装后重试",
+        file=sys.stderr,
+    )
     raise SystemExit(1)
 
 from pathlib import Path  # noqa: E402

@@ -18,10 +18,9 @@ from .docker import DevError, UsageError
 from .envfile import Spec, compose_var_defaults, init_env, load_spec, write_example
 
 
-def _compose_services() -> tuple[dict[str, Any], dict[str, Any]]:
-    cfg = docker.compose_config()["services"]
-    raw = docker.compose_config(raw=True)["services"]
-    return cfg, raw
+def _compose_services() -> dict[str, Any]:
+    """插值后的 compose 服务表；不读 raw 配置（仅 preflight 内部按需读取）。"""
+    return docker.compose_config()["services"]
 
 
 def _print_issues(issues: list[preflight.Issue]) -> tuple[int, int]:
@@ -49,7 +48,7 @@ def _do_up(
 ) -> int:
     if wait_timeout <= 0:
         raise UsageError("--wait-timeout 必须是正整数")
-    cfg, _ = _compose_services()
+    cfg = _compose_services()
     svcs = preflight.expand_targets(targets, cfg)
     scope = preflight.dep_closure(svcs, cfg)
     fails, _ = _print_issues(preflight.run_checks(spec, targets=scope, strict=True, force=force))
@@ -118,7 +117,7 @@ def _cmd_up(ns: argparse.Namespace) -> int:
 def _cmd_down(ns: argparse.Namespace) -> int:
     if not ns.targets:
         return docker.passthrough(docker.compose_base(["*"]) + ["down", "--remove-orphans"])
-    cfg, _ = _compose_services()
+    cfg = _compose_services()
     svcs = preflight.expand_targets(ns.targets, cfg)
     _guard_running_deps(svcs, cfg, ns.force, "移除")
     rc = docker.passthrough(docker.compose_base(["*"]) + ["stop"] + svcs)
@@ -130,13 +129,15 @@ def _cmd_down(ns: argparse.Namespace) -> int:
 def _cmd_stop(ns: argparse.Namespace) -> int:
     if not ns.targets:
         return docker.passthrough(docker.compose_base(["*"]) + ["stop"])
-    cfg, _ = _compose_services()
+    cfg = _compose_services()
     svcs = preflight.expand_targets(ns.targets, cfg)
     _guard_running_deps(svcs, cfg, ns.force, "停止")
     return docker.passthrough(docker.compose_base(["*"]) + ["stop"] + svcs)
 
 
 def _cmd_restart(ns: argparse.Namespace) -> int:
+    if ns.force and not ns.recreate:
+        raise UsageError("--force 仅配合 --recreate 使用（普通 restart 不改变容器与端口）")
     if ns.recreate:
         return _do_up(
             load_spec(),
@@ -146,7 +147,7 @@ def _cmd_restart(ns: argparse.Namespace) -> int:
             dry_run=False,
             wait_timeout=ns.wait_timeout,
         )
-    cfg, _ = _compose_services()
+    cfg = _compose_services()
     svcs = preflight.expand_targets(ns.targets, cfg)
     return docker.passthrough(docker.compose_base(["*"]) + ["restart"] + svcs)
 
@@ -154,7 +155,7 @@ def _cmd_restart(ns: argparse.Namespace) -> int:
 def _cmd_pull(ns: argparse.Namespace) -> int:
     argv = docker.compose_base(["*"]) + ["pull"]
     if ns.targets:
-        cfg, _ = _compose_services()
+        cfg = _compose_services()
         argv += preflight.expand_targets(ns.targets, cfg)
     return docker.passthrough(argv)
 
@@ -167,7 +168,7 @@ def _cmd_ps(ns: argparse.Namespace) -> int:
 
 
 def _single_service(name: str) -> dict[str, Any]:
-    cfg, _ = _compose_services()
+    cfg = _compose_services()
     if name not in cfg:
         raise UsageError(f"未知服务：{name}（可用：{', '.join(sorted(cfg))}）")
     return cfg[name]
