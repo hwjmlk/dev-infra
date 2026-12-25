@@ -1,13 +1,12 @@
 # dev-infra 踩坑与兼容说明
 
 `compose.yaml` 中各中间件在 macOS + Docker Desktop / Kiri 下的实测注意事项。
-运行时事实以 `compose.yaml` 为准，密钥规则 / endpoints / 互斥槽位等声明式策略以 `spec.toml` 为准；通用约定见 `README.md`。
+运行时事实以 `compose.yaml` 为准，密钥生成规则与互斥槽位声明在 `spec.toml`；通用约定见 `README.md`。
 
 ## 版本策略
 
 - 所有镜像钉到**稳定分支的当前 patch**（LTS / 长期维护线 / stable），不追大版本与刚发布的新分支；
-  具体版本以 `compose.yaml` 为准。
-- `spec.toml` 的 `allow_latest` 为空，禁止 `latest` 或无 tag 镜像。
+  具体版本以 `compose.yaml` 为准；预检/`doctor` 会对 `latest` 或无 tag 镜像给出 WARN。
 
 ## RocketMQ
 
@@ -24,7 +23,7 @@
   宿主机上的 Java 客户端有两种访问方式：
   1. 推荐：宿主机 `/etc/hosts` 增加 `127.0.0.1 host.docker.internal`（不影响容器内 DNS）；
   2. 备选：`.env` 设置 `BIND_ADDR=0.0.0.0` 与 `ROCKETMQ_HOST=<宿主机 LAN IP>`（同时设置
-     `INFRA_HOST` 同值供 urls/Kafka 使用），供局域网访问。
+     `INFRA_HOST` 同值供宿主机 Kafka 客户端使用），供局域网访问。
   `./dev doctor` 在显式设置 `ROCKETMQ_HOST` 或 broker 运行时检查宿主机能否解析并给出 WARN。
 - 故意不挂 `/home/rocketmq/store` 卷：挂载会导致 broker exit 255，本地调试数据留在容器可写层，
   `./dev down` 后丢失。
@@ -52,13 +51,13 @@
 - Nacos 3.x 强制鉴权，缺少 `NACOS_AUTH_TOKEN` 等必填变量会启动失败；`NACOS_AUTH_TOKEN` 需为 Base64
   且解码后至少 32 字节（`./dev init` 按 `spec.toml` 的 `generator = "base64"` 生成 48 字节随机值）。
   compose.yaml 中密钥写作 `${VAR:-}` 而非 `${VAR:?}`：缺密钥只在 `./dev up` 或 `./dev restart --recreate`
-  预检中按目标服务的 `required_secrets` 拦截，因此 `down`/`stop`/`clean`/`ps`/`urls` 在 `.env` 缺失或不完整时始终可用。
+  预检中按目标服务实际引用的密钥变量自动推导并拦截，因此 `down`/`stop`/`clean`/`ps` 在 `.env` 缺失或不完整时仍可用。
 - 3.2+ 服务端不兼容 nacos-client 1.x；Boot 3+ 使用 2.x/3.x 客户端不受影响。
 - 探活使用 gRPC 9848 的 TCP 端口（控制台 8848 需鉴权，302/401 不适合做健康判据）。
 - **gRPC `+1000` 端口偏移**：Nacos Java 客户端默认按 `HTTP 端口 + 1000` 推导 gRPC 端口（除非显式指定客户端
   gRPC 端口或偏移参数）。容器内始终监听 `8848`/`9848`，但宿主机映射若把 `NACOS_PORT` 改成 `18848` 而保留
   `NACOS_GRPC_PORT=9848`，客户端会尝试连接宿主机 `19848` 而失败。修改 `NACOS_PORT` 时必须同步设置
-  `NACOS_GRPC_PORT=NACOS_PORT+1000`；`./dev doctor` 会检查并给出 WARN（该约束声明在 `spec.toml` 的 `port_offsets` 中，非代码硬编码）。
+  `NACOS_GRPC_PORT=NACOS_PORT+1000`；`./dev doctor` 会对不满足 +1000 的情况给出 WARN。
 - 控制台默认账号密码若仍为 `nacos/nacos`，请首次登录后修改。
 
 ## 数据库

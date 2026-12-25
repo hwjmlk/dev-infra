@@ -34,43 +34,46 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   smoke:
-    # 真实容器冒烟：覆盖启动依赖闭包、健康检查与自定义宿主机端口回归。
+    # 真实容器冒烟：隔离脚本 + 跨依赖拉起 + 反向依赖保护 + exec 退出码透传。
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # 避开 GitHub runner 上可能预装/运行的 MySQL(3306)/Postgres 等默认端口服务
+      # 避开 GitHub runner 上可能预装/运行的 MySQL(3306)/Mongo(27017) 默认端口服务
       MYSQL_PORT: "13306"
-      REDIS_PORT: "16379"
       MONGO_PORT: "27018"
       MONGO_EXPRESS_PORT: "18081"
-      KAFKA_PORT: "19092"
-      KAFKA_UI_PORT: "18899"
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
-      - name: Init isolated env
-        run: ./dev init
-      - name: Smoke core (mysql + redis)
+      - name: Isolated end-to-end smoke (init/up/exec/down/exit code)
+        run: ./scripts/smoke.sh
+      - name: Init env and preflight dry-run
         run: |
-          ./dev up mysql redis --wait-timeout 240
-          ./dev ps --output json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]'
-          ./dev diff mysql redis
-          ./dev urls
-          ./dev exec mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin ping -uroot --silent'
-      - name: Down core
-        run: ./dev down mysql redis
-      - name: Smoke db pair (mongodb + mongo-express Basic Auth /status)
-        run: ./dev up mongodb mongo-express --wait-timeout 240
-      - name: Down db pair
-        run: ./dev down
-      - name: Smoke mq pair (kafka + kafka-ui with custom KAFKA_PORT)
+          ./dev init
+          ./dev doctor
+          ./dev up mysql --dry-run
+      - name: Smoke db pair (Compose native depends_on auto-starts mongodb)
         run: |
-          ./dev up kafka kafka-ui --wait-timeout 300
-          ./dev urls kafka | grep ':19092'
+          ./dev up mongo-express --wait-timeout 240
+          ./dev ps
+          # mongo-express 运行中直接 down 其依赖 mongodb 必须被反向依赖保护拦截
+          if ./dev down mongodb; then
+            echo "expected reverse-dependency protection to reject"
+            exit 1
+          fi
+          ./dev exec mongo-express -- node -e 'console.log("exec ok")'
+          # 验证 exec 非零退出码原样透传
+          rc=0
+          ./dev exec mongo-express -- node -e 'process.exit(42)' || rc=$?
+          test "$rc" -eq 42
+      - name: Down mongo services
+        run: |
+          ./dev down mongo-express
+          ./dev down mongodb
+          ./dev down
       - name: Cleanup all containers and volumes
         if: always()
-        run: |
-          ./dev clean --yes || docker compose --profile '*' down -v --remove-orphans
+        run: docker compose --profile '*' down -v --remove-orphans

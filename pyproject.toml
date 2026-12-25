@@ -12,7 +12,9 @@ select = ["E4", "E7", "E9", "F", "I"]
 pythonVersion = "3.11"
 include = ["devinfra", "tests"]
 exclude = ["**/__pycache__", ".venv", ".ruff_cache"]
-typeCheckingMode = "recommended"
+# standard 已覆盖函数签名与类型错误；不对 json.loads 返回的字典键值做逐层 Unknown 苛责，
+# 避免为了迎合检查器再堆一层强类型包装 DTO（本项目前一次过度工程化的教训之一）。
+typeCheckingMode = "standard"
 # argparse 注册、subprocess/compose 副作用调用等无需接收返回值；
 # 该规则噪音大且不指向真实缺陷，关闭。
 reportUnusedCallResult = false

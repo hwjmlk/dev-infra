@@ -1,398 +1,53 @@
-# dev-infra 领域清单（唯一的声明式策略与展示事实源，标准库 tomllib 读取）
+# dev-infra 补充声明：只写 compose.yaml 表达不了的事实。
+# 分组（profiles）、依赖（depends_on）、端口、内存上限、服务所需密钥引用均直接从 compose.yaml 推导，不在此重复登记。
 #
-# - compose.yaml 只负责容器编排事实；密钥一律写作 ${VAR:-}，必填与强度由本文件声明、在 up/restart --recreate 时校验。
-# - [vars.*]     变量 Schema：驱动 .env.example、./dev init、./dev env 与密钥/端口/host 规则。
-# - [slots.*]    能力槽位：同组服务互斥（替代 conflicts 与代码硬编码）。
-# - [services.*] 服务元数据：所需密钥、按容器端口声明的 endpoints、声明式端口偏移约束。
+# [secrets.<变量名>] 密钥生成与强度规则（init 生成 .env、up/doctor 预检使用）：
+#   desc              说明文案（写入 .env.example 注释）
+#   example           模板占位值（默认 change-me-<小写变量名>）
+#   generator         "urlsafe"（默认）或 "base64"
+#   min_length        最小长度（默认 12）
+#   base64_min_bytes  若 >0，要求合法 Base64 且解码后不少于该字节数（默认 0）
+#   url_safe          是否只允许 URL 安全字符 A-Za-z0-9._~-（默认 false）
+#
+# [slots.<名称>] 互斥槽位：同一槽位的服务不能同时启动。
 
-[allow_latest]
-services = []
+[secrets.MYSQL_ROOT_PASSWORD]
+desc = "MySQL root 密码"
+
+[secrets.REDIS_PASSWORD]
+desc = "Redis requirepass"
+
+[secrets.POSTGRES_PASSWORD]
+desc = "PostgreSQL 密码"
+
+[secrets.MONGO_ROOT_PASSWORD]
+desc = "MongoDB root 密码（会拼进 mongo-express 的 URL，需 URL-safe 字符）"
+url_safe = true
+
+[secrets.RABBITMQ_DEFAULT_PASS]
+desc = "RabbitMQ 默认用户密码"
+
+[secrets.NACOS_AUTH_TOKEN]
+desc = "Nacos 3.x 鉴权令牌（Base64，解码后至少 32 字节）"
+generator = "base64"
+base64_min_bytes = 32
+
+[secrets.NACOS_AUTH_IDENTITY_KEY]
+desc = "Nacos 3.x 服务端身份标识 KEY"
+
+[secrets.NACOS_AUTH_IDENTITY_VALUE]
+desc = "Nacos 3.x 服务端身份标识 VALUE"
+
+[secrets.GRAFANA_ADMIN_PASSWORD]
+desc = "Grafana admin 密码"
+
+[secrets.MINIO_ROOT_PASSWORD]
+desc = "Silo（原 MinIO）root 密码，至少 12 位"
+example = "change-me-silo-password"
+
+[secrets.RUSTFS_ROOT_PASSWORD]
+desc = "RustFS root 密码"
 
 [slots.s3]
 members = ["minio", "rustfs"]
 label = "对象存储（S3 兼容）"
-
-# ==================== 密钥（顺序即 .env.example / init 输出顺序） ====================
-
-[vars.MYSQL_ROOT_PASSWORD]
-kind = "secret"
-desc = "MySQL root 密码"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-mysql-root-password"
-
-[vars.REDIS_PASSWORD]
-kind = "secret"
-desc = "Redis requirepass"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-redis-password"
-
-[vars.POSTGRES_PASSWORD]
-kind = "secret"
-desc = "PostgreSQL 密码"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-postgres-password"
-
-[vars.MONGO_ROOT_PASSWORD]
-kind = "secret"
-desc = "MongoDB root 密码（会拼进 mongo-express 的 URL，需 URL-safe 字符）"
-generator = "urlsafe"
-min_length = 12
-url_safe = true
-example = "change-me-mongo-root-password"
-
-[vars.RABBITMQ_DEFAULT_PASS]
-kind = "secret"
-desc = "RabbitMQ 默认用户密码"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-rabbitmq-password"
-
-[vars.NACOS_AUTH_TOKEN]
-kind = "secret"
-desc = "Nacos 3.x 鉴权令牌（Base64，解码后至少 32 字节）"
-generator = "base64"
-base64_min_bytes = 32
-min_length = 12
-example = "change-me-nacos-auth-token"
-
-[vars.NACOS_AUTH_IDENTITY_KEY]
-kind = "secret"
-desc = "Nacos 3.x 服务端身份标识 KEY"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-nacos-identity-key"
-
-[vars.NACOS_AUTH_IDENTITY_VALUE]
-kind = "secret"
-desc = "Nacos 3.x 服务端身份标识 VALUE"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-nacos-identity-value"
-
-[vars.GRAFANA_ADMIN_PASSWORD]
-kind = "secret"
-desc = "Grafana admin 密码"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-grafana-password"
-
-[vars.MINIO_ROOT_PASSWORD]
-kind = "secret"
-desc = "Silo（原 MinIO）root 密码，至少 12 位"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-silo-password"
-
-[vars.RUSTFS_ROOT_PASSWORD]
-kind = "secret"
-desc = "RustFS root 密码"
-generator = "urlsafe"
-min_length = 12
-example = "change-me-rustfs-password"
-
-# ==================== 主机与绑定 ====================
-
-[vars.BIND_ADDR]
-kind = "bind"
-default = "127.0.0.1"
-desc = "宿主机端口绑定 IPv4（只接受 IPv4；0.0.0.0 暴露到局域网）"
-
-[vars.INFRA_HOST]
-kind = "host"
-default = "localhost"
-desc = "客户端访问主机名/IP（影响 urls 与 Kafka 广播地址）"
-
-[vars.ROCKETMQ_HOST]
-kind = "host"
-default = "host.docker.internal"
-desc = "RocketMQ broker 广播地址（默认供容器内 dashboard 访问）"
-
-# ==================== 非密钥可覆盖字符串 ====================
-
-[vars.MYSQL_DATABASE]
-kind = "string"
-default = ""
-desc = "MySQL 初始化数据库名（可选）"
-
-[vars.POSTGRES_USER]
-kind = "string"
-default = "postgres"
-desc = "PostgreSQL 用户名"
-
-[vars.MONGO_ROOT_USER]
-kind = "string"
-default = "root"
-desc = "MongoDB root 用户名"
-
-[vars.MONGO_EXPRESS_USER]
-kind = "string"
-default = "admin"
-desc = "mongo-express Basic Auth 用户名（密码复用 MONGO_ROOT_PASSWORD）"
-
-[vars.RABBITMQ_DEFAULT_USER]
-kind = "string"
-default = "devuser"
-desc = "RabbitMQ 默认用户名（避免 guest，仅限 localhost 登录）"
-
-[vars.GRAFANA_ADMIN_USER]
-kind = "string"
-default = "admin"
-desc = "Grafana admin 用户名"
-
-[vars.MINIO_ROOT_USER]
-kind = "string"
-default = "minioadmin"
-desc = "Silo（原 MinIO）root 用户名"
-
-[vars.RUSTFS_ROOT_USER]
-kind = "string"
-default = "rustfsadmin"
-desc = "RustFS root 用户名"
-
-# ==================== 宿主机端口变量（默认值/容器端口/所属服务由 compose.yaml 端口映射自动推导） ====================
-
-[vars.MYSQL_PORT]
-kind = "port"
-desc = "MySQL 宿主机端口"
-
-[vars.REDIS_PORT]
-kind = "port"
-desc = "Redis 宿主机端口"
-
-[vars.POSTGRES_PORT]
-kind = "port"
-desc = "PostgreSQL 宿主机端口"
-
-[vars.MONGO_PORT]
-kind = "port"
-desc = "MongoDB 宿主机端口"
-
-[vars.MONGO_EXPRESS_PORT]
-kind = "port"
-desc = "mongo-express 宿主机端口"
-
-[vars.NACOS_PORT]
-kind = "port"
-desc = "Nacos HTTP 宿主机端口（未显式设置 NACOS_GRPC_PORT 时自动按 +1000 派生）"
-
-[vars.NACOS_GRPC_PORT]
-kind = "port"
-desc = "Nacos gRPC 宿主机端口（留空/不设时按 NACOS_PORT+1000 自动派生）"
-
-[vars.RABBITMQ_PORT]
-kind = "port"
-desc = "RabbitMQ AMQP 宿主机端口"
-
-[vars.RABBITMQ_MANAGEMENT_PORT]
-kind = "port"
-desc = "RabbitMQ 管理台宿主机端口"
-
-[vars.KAFKA_PORT]
-kind = "port"
-desc = "Kafka 宿主机端口"
-
-[vars.KAFKA_UI_PORT]
-kind = "port"
-desc = "kafka-ui 宿主机端口"
-
-[vars.ROCKETMQ_NAMESRV_PORT]
-kind = "port"
-desc = "RocketMQ NameServer 宿主机端口"
-
-[vars.ROCKETMQ_DASHBOARD_PORT]
-kind = "port"
-desc = "RocketMQ Dashboard 宿主机端口"
-
-[vars.ES_HTTP_PORT]
-kind = "port"
-desc = "Elasticsearch HTTP 宿主机端口"
-
-[vars.KIBANA_PORT]
-kind = "port"
-desc = "Kibana 宿主机端口"
-
-[vars.SEATA_PORT]
-kind = "port"
-desc = "Seata 宿主机端口"
-
-[vars.PROMETHEUS_PORT]
-kind = "port"
-desc = "Prometheus 宿主机端口"
-
-[vars.GRAFANA_PORT]
-kind = "port"
-desc = "Grafana 宿主机端口"
-
-[vars.MINIO_API_PORT]
-kind = "port"
-desc = "Silo（MinIO）API 宿主机端口"
-
-[vars.MINIO_CONSOLE_PORT]
-kind = "port"
-desc = "Silo（MinIO）控制台宿主机端口"
-
-[vars.RUSTFS_API_PORT]
-kind = "port"
-desc = "RustFS API 宿主机端口"
-
-[vars.RUSTFS_CONSOLE_PORT]
-kind = "port"
-desc = "RustFS 控制台宿主机端口"
-
-[vars.NGINX_PORT]
-kind = "port"
-desc = "Nginx 宿主机端口"
-
-[vars.PORTAINER_PORT]
-kind = "port"
-desc = "Portainer HTTP 宿主机端口"
-
-[vars.PORTAINER_HTTPS_PORT]
-kind = "port"
-desc = "Portainer HTTPS 宿主机端口"
-
-[vars.ADMINER_PORT]
-kind = "port"
-desc = "Adminer 宿主机端口"
-
-[vars.REDIS_INSIGHT_PORT]
-kind = "port"
-desc = "RedisInsight 宿主机端口"
-
-# ==================== 服务元数据（endpoints 按容器端口索引） ====================
-
-[services.mysql]
-required_secrets = ["MYSQL_ROOT_PASSWORD"]
-credential_var = "MYSQL_ROOT_PASSWORD"
-endpoints = [
-    { kind = "uri", scheme = "jdbc:mysql://", container_port = 3306 },
-]
-
-[services.redis]
-required_secrets = ["REDIS_PASSWORD"]
-endpoints = [
-    { kind = "uri", scheme = "redis://", container_port = 6379 },
-]
-
-[services.postgres]
-required_secrets = ["POSTGRES_PASSWORD"]
-endpoints = [
-    { kind = "uri", scheme = "jdbc:postgresql://", container_port = 5432 },
-]
-
-[services.mongodb]
-required_secrets = ["MONGO_ROOT_PASSWORD"]
-endpoints = [
-    { kind = "uri", scheme = "mongodb://", container_port = 27017 },
-]
-
-[services.mongo-express]
-required_secrets = ["MONGO_ROOT_PASSWORD"]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 8081, path = "/" },
-]
-
-[services.nacos]
-required_secrets = ["NACOS_AUTH_TOKEN", "NACOS_AUTH_IDENTITY_KEY", "NACOS_AUTH_IDENTITY_VALUE"]
-endpoints = [
-    { kind = "uri", scheme = "nacos://", container_port = 8848 },
-    { kind = "ui", scheme = "http://", container_port = 8848, path = "/nacos" },
-]
-port_offsets = [
-    { base = 8848, target = 9848, label = "Nacos gRPC 端口" },
-]
-
-[services.rabbitmq]
-required_secrets = ["RABBITMQ_DEFAULT_PASS"]
-endpoints = [
-    { kind = "uri", scheme = "amqp://", container_port = 5672 },
-    { kind = "ui", scheme = "http://", container_port = 15672, path = "/" },
-]
-
-[services.kafka]
-endpoints = [
-    { kind = "uri", scheme = "kafka://", container_port = 9092 },
-]
-
-[services.kafka-ui]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 8080, path = "/" },
-]
-
-[services.rocketmq-namesrv]
-endpoints = [
-    { kind = "uri", scheme = "rmq://", container_port = 9876 },
-]
-
-[services.rocketmq-broker]
-endpoints = [
-    { kind = "uri", scheme = "rmq://", container_port = 10911 },
-]
-
-[services.rocketmq-dashboard]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 8082, path = "/" },
-]
-
-[services.elasticsearch]
-endpoints = [
-    { kind = "uri", scheme = "http://", container_port = 9200 },
-]
-
-[services.kibana]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 5601, path = "/" },
-]
-
-[services.seata]
-endpoints = [
-    { kind = "uri", scheme = "seata://", container_port = 8091 },
-]
-
-[services.prometheus]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 9090, path = "/" },
-]
-
-[services.grafana]
-required_secrets = ["GRAFANA_ADMIN_PASSWORD"]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 3000, path = "/" },
-]
-
-[services.minio]
-required_secrets = ["MINIO_ROOT_PASSWORD"]
-endpoints = [
-    { kind = "uri", scheme = "s3://", container_port = 9000 },
-    { kind = "ui", scheme = "http://", container_port = 9001, path = "/" },
-]
-
-[services.rustfs]
-required_secrets = ["RUSTFS_ROOT_PASSWORD"]
-endpoints = [
-    { kind = "uri", scheme = "s3://", container_port = 9000 },
-    { kind = "ui", scheme = "http://", container_port = 9001, path = "/" },
-]
-
-[services.nginx]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 80, path = "/" },
-]
-
-[services.portainer]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 9000, path = "/" },
-]
-
-[services.adminer]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 8080, path = "/" },
-]
-
-[services.redisinsight]
-endpoints = [
-    { kind = "ui", scheme = "http://", container_port = 5540, path = "/" },
-]

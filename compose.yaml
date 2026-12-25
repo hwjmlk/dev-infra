@@ -1,7 +1,7 @@
-# dev-infra 运行时事实源（macOS 本机开发，非生产编排）
+# dev-infra 唯一编排事实源（macOS 本机开发，非生产编排）
 #
-# - 入口：./dev（运行时事实只读本文件）
-# - 领域清单（密钥规则 / endpoints / 互斥槽位 / allow_latest）：spec.toml
+# - 入口：./dev（薄封装：预检 + 直接透传 docker compose；分组、依赖、哈希重建均由 Compose 原生负责）
+# - spec.toml 只声明 Compose 表达不了的内容：密钥生成/强度规则（[secrets.*]）与互斥槽位（[slots.*]）
 # - 踩坑与兼容说明：docs/pitfalls.md
 # - 端口默认只绑定 127.0.0.1（BIND_ADDR 只接受 IPv4）；局域网共享需设置 BIND_ADDR=0.0.0.0 与 INFRA_HOST
 # - 分组名 = profile 名；无 profile 的服务归入 core 组（默认栈）

@@ -1,0 +1,315 @@
+"""Docker / Compose 薄封装：子进程执行、只读配置读取与本机运行态探测。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+COMPOSE_FILE = ROOT / "compose.yaml"
+DOTENV_PATH = ROOT / ".env"
+EXAMPLE_PATH = ROOT / ".env.example"
+
+# 只读 config 的降级 host：避免 .env 误填 BIND_ADDR=localhost 时连体检报告都出不来。
+# 绝不用于 up/stop/exec 等真实变更命令（非幂等命令绝不自动重试）。
+SAFE_HOST_OVERRIDES = {"BIND_ADDR": "127.0.0.1", "ROCKETMQ_HOST": "host.docker.internal"}
+
+_PORT_MAP_RE = re.compile(r":(\d+)->(\d+)/tcp")
+PROJECT_NAME_RE = re.compile(r"^name\s*:\s*([A-Za-z0-9_.-]+)", re.M)
+
+# 单次 CLI 调用内的只读配置缓存（CLI 生命周期极短，init 写 .env 后会主动清理）
+_config_cache: dict[bool, dict[str, Any]] = {}
+
+
+class DevError(Exception):
+    """运行/配置错误（CLI 退出码 1）。"""
+
+
+class UsageError(DevError):
+    """参数用法错误（CLI 退出码 2）。"""
+
+
+def run(
+    argv: list[str],
+    *,
+    timeout: float | None = 30,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """捕获输出的非交互命令；stdin 固定 DEVNULL，避免子进程意外等待输入。"""
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+    try:
+        return subprocess.run(
+            argv,
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        raise DevError(f"命令不存在：{argv[0]}（请确认已安装并在 PATH 中）") from None
+    except subprocess.TimeoutExpired:
+        raise DevError(f"命令超时（{timeout:g}s）：{' '.join(argv[:6])}") from None
+    except OSError as exc:
+        raise DevError(f"执行命令失败（{argv[0]}）：{exc}") from None
+
+
+def passthrough(argv: list[str]) -> int:
+    """直接继承当前环境、stdin/stdout/stderr 执行，永不超时；返回子进程退出码。
+
+    用于 logs -f、交互式 exec、compose 透传和 up：不经过 Python 管道转发，不缓冲输出。
+    """
+    try:
+        return subprocess.run(argv, cwd=ROOT).returncode
+    except FileNotFoundError:
+        raise DevError(f"命令不存在：{argv[0]}") from None
+    except KeyboardInterrupt:
+        return 130
+
+
+def compose_base(profiles: list[str] | tuple[str, ...] = ()) -> list[str]:
+    argv = ["docker", "compose", "-f", str(COMPOSE_FILE), "--project-directory", str(ROOT)]
+    for p in profiles:
+        argv += ["--profile", p]
+    return argv
+
+
+def project_name() -> str:
+    try:
+        m = PROJECT_NAME_RE.search(COMPOSE_FILE.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return "dev-infra"
+
+
+def clear_config_cache() -> None:
+    _config_cache.clear()
+
+
+def compose_config(*, raw: bool = False) -> dict[str, Any]:
+    """读取全 profile 的 compose 配置 JSON（raw=True 时不插值，不依赖 .env 值）。
+
+    仅在只读场景对非法 host（如 BIND_ADDR=localhost）用 SAFE_HOST_OVERRIDES 重读一次。
+    """
+    if raw in _config_cache:
+        return _config_cache[raw]
+    base = compose_base(["*"]) + ["config"]
+    argv = base + (["--no-interpolate"] if raw else []) + ["--format", "json"]
+    proc = run(argv, timeout=60)
+    if proc.returncode != 0 and "invalid ip address" in proc.stderr.lower():
+        fallback = {k: v for k, v in SAFE_HOST_OVERRIDES.items() if k not in os.environ}
+        proc = run(argv, timeout=60, extra_env=fallback)
+    if proc.returncode != 0:
+        raise DevError(
+            f"docker compose config 失败：\n{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise DevError(f"compose config 输出不是合法 JSON：{exc}") from None
+    _config_cache[raw] = data
+    return data
+
+
+def compose_env() -> dict[str, str]:
+    """`docker compose config --environment` 插值后的有效环境变量（含 .env 与进程环境）。"""
+    argv = compose_base(["*"]) + ["config", "--environment"]
+    proc = run(argv, timeout=30)
+    if proc.returncode != 0 and "invalid ip address" in proc.stderr.lower():
+        fallback = {k: v for k, v in SAFE_HOST_OVERRIDES.items() if k not in os.environ}
+        proc = run(argv, timeout=30, extra_env=fallback)
+    if proc.returncode != 0:
+        raise DevError(f"无法读取 compose 环境变量：{proc.stderr.strip()}")
+    out: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key:
+            out[key] = val
+    return out
+
+
+def format_mem(nbytes: int) -> str:
+    gb = nbytes / (1024**3)
+    if gb >= 1:
+        return f"{gb:.2f}".rstrip("0").rstrip(".") + "g"
+    return f"{round(nbytes / (1024**2))}m"
+
+
+def compose_version() -> str | None:
+    """`docker compose version --short`；Compose 插件缺失时返回 None。"""
+    try:
+        proc = run(["docker", "compose", "version", "--short"], timeout=10)
+    except DevError:
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def docker_mem_total() -> int | None:
+    proc = run(["docker", "info", "--format", "{{.MemTotal}}"], timeout=10)
+    if proc.returncode != 0:
+        return None
+    try:
+        return int(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
+def docker_port_owners() -> dict[int, str]:
+    """宿主机已发布端口 -> 占用它的 Docker 容器描述。"""
+    proc = run(
+        [
+            "docker",
+            "ps",
+            "--format",
+            '{{.Ports}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}',
+        ],
+        timeout=15,
+    )
+    owners: dict[int, str] = {}
+    if proc.returncode != 0:
+        return owners
+    for line in proc.stdout.splitlines():
+        ports_str, _, rest = line.partition("\t")
+        name, _, project = rest.partition("\t")
+        desc = f"Docker 容器 {name}" + (f"（项目 {project}）" if project else "")
+        for m in _PORT_MAP_RE.finditer(ports_str):
+            owners.setdefault(int(m.group(1)), desc)
+    return owners
+
+
+def project_containers() -> dict[str, dict[str, str]]:
+    """本项目已创建容器：service -> {state, name}。"""
+    proc = run(
+        [
+            "docker",
+            "ps",
+            "-a",
+            "--filter",
+            f"label=com.docker.compose.project={project_name()}",
+            "--format",
+            '{{.Label "com.docker.compose.service"}}\t{{.State}}\t{{.Names}}',
+        ],
+        timeout=15,
+    )
+    out: dict[str, dict[str, str]] = {}
+    if proc.returncode != 0:
+        return out
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0]:
+            out[parts[0]] = {"state": parts[1], "name": parts[2]}
+    return out
+
+
+def port_listeners() -> dict[int, tuple[str, str]] | None:
+    """lsof 探测宿主机 TCP LISTEN：port -> (命令名, pid)；lsof 不可用返回 None。"""
+    try:
+        proc = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], timeout=10)
+    except DevError:
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    listeners: dict[int, tuple[str, str]] = {}
+    pid = cmd = ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("c"):
+            cmd = line[1:]
+        elif line.startswith("n") and cmd:
+            m = re.search(r":(\d+)(?:\s|$)", line[1:])
+            if m:
+                listeners.setdefault(int(m.group(1)), (cmd, pid))
+    return listeners
+
+
+def port_connectable(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def host_resolvable(host: str) -> bool:
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except OSError:
+        return False
+
+
+def image_volumes(image: str) -> list[str]:
+    """本地已拉取镜像声明的 VOLUME 路径；镜像未拉取时返回空列表（绝不触发 pull）。"""
+    proc = run(
+        ["docker", "image", "inspect", image, "--format", "{{json .Config.Volumes}}"], timeout=10
+    )
+    if proc.returncode != 0:
+        return []
+    raw = proc.stdout.strip()
+    if not raw or raw == "null":
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    return sorted(str(k) for k in data) if isinstance(data, dict) else []
+
+
+def mysql_auth_ok(container_name: str, password: str) -> bool | None:
+    """真实执行 SELECT 1 验证密码；True=正确，False=认证拒绝，None=不可达/未知。
+
+    绝不可用 mysqladmin ping 验密：错误密码它也返回退出码 0。
+    密码只经 MYSQL_PWD 环境传递，不进 argv。
+    """
+    env = dict(os.environ)
+    env["MYSQL_PWD"] = password
+    argv = [
+        "docker",
+        "exec",
+        "-i",
+        "-e",
+        "MYSQL_PWD",
+        container_name,
+        "mysql",
+        "-uroot",
+        "-h",
+        "127.0.0.1",
+        "--batch",
+        "--skip-column-names",
+        "-e",
+        "SELECT 1",
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            env=env,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode == 0:
+        return True
+    err = proc.stderr.lower()
+    if "error 1045" in err or "access denied" in err:
+        return False
+    return None
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    """把错误输出里出现的密钥原文替换为 ********。"""
+    out = text
+    for val in sorted((v for v in secrets if v), key=len, reverse=True):
+        out = out.replace(val, "********")
+    return out

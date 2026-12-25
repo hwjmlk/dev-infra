@@ -1,6 +1,5 @@
 # 本地环境配置（含密码，模板 .env.example 保留）
 .env
-.dev-infra.lock
 .env.*
 !.env.example
 
