@@ -1,0 +1,11 @@
+[global]
+flavor = "standard"
+disable = ["MD013", "MD033", "MD036"]
+
+[MD060]
+enabled = false
+style = "compact"
+aligned-delimiter = true
+
+[MD028]
+fix = true

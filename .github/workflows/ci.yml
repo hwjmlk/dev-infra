@@ -16,8 +16,7 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install dev dependencies
-        run: python -m pip install -r requirements-dev.txt
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Validate compose config and spec template sync
         run: |
           # 密钥为 ${VAR:-}，无 .env 时 config 必须成功
@@ -25,11 +24,11 @@ jobs:
           ./dev init --example
           git diff --exit-code .env.example
       - name: Lint
-        run: ruff check devinfra tests
+        run: uvx ruff check devinfra tests
       - name: Format check
-        run: ruff format --check devinfra tests
+        run: uvx ruff format --check devinfra tests
       - name: Type check (basedpyright)
-        run: basedpyright
+        run: uvx basedpyright
       - name: Tests
         run: python -m unittest discover -s tests -v
 

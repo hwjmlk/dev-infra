@@ -131,13 +131,14 @@ docs/             中间件踩坑说明（pitfalls.md）与维护者实现笔记
 ## 开发与测试
 
 ```bash
-python3 -m pip install -r requirements-dev.txt
 ruff check devinfra tests
 ruff format --check devinfra tests
 basedpyright
 python3 -m unittest discover -s tests -v
 ./scripts/smoke.sh   # 需本机 Docker 运行中；在临时目录用独立项目名起 Redis 验证完整链路，结束后自动清理
 ```
+
+工具链由全局 uv 提供（`ruff` / `basedpyright` 为 `uv tool` 常驻工具），本仓库不建 venv、不锁定工具版本。
 
 CI 还会校验 `docker compose --profile '*' config -q`（无 `.env` 下通过）、`.env.example` 与生成器同步、
 ruff/basedpyright/单测，并在 GitHub Runner 上用真实 Docker 跑冒烟。
