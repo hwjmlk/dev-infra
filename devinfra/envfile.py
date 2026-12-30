@@ -10,6 +10,7 @@ import re
 import secrets
 import tempfile
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -278,27 +279,23 @@ def format_env_value(value: str) -> str:
     return f'"{escaped}"'
 
 
-def _iter_strings(node: Any) -> list[str]:
+def iter_strings(node: Any) -> Iterator[str]:
+    """深度优先产出配置树中的全部字符串叶子，不构造中间列表。"""
     if isinstance(node, str):
-        return [node]
-    if isinstance(node, dict):
-        out: list[str] = []
+        yield node
+    elif isinstance(node, dict):
         for v in node.values():
-            out.extend(_iter_strings(v))
-        return out
-    if isinstance(node, list):
-        out = []
+            yield from iter_strings(v)
+    elif isinstance(node, list):
         for v in node:
-            out.extend(_iter_strings(v))
-        return out
-    return []
+            yield from iter_strings(v)
 
 
 def compose_var_defaults() -> dict[str, str]:
     """从 compose.yaml 原始字符串（--no-interpolate）提取 ${VAR:-default} 默认值。"""
     raw_services = compose_config(raw=True).get("services", {})
     defaults: dict[str, str] = {}
-    for leaf in _iter_strings(raw_services):
+    for leaf in iter_strings(raw_services):
         for m in _DEFAULT_REF_RE.finditer(leaf):
             defaults.setdefault(m.group(1), m.group(2))
     return defaults

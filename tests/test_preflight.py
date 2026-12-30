@@ -223,12 +223,12 @@ class RulesTest(unittest.TestCase):
         hints = preflight.port_var_hints(raw, ["app"])
         self.assertNotIn(("app", 9090), hints)
 
-    def test_unknown_dotenv_keys_catches_typos(self) -> None:
-        unknown = preflight.unknown_dotenv_keys(
-            {"MYSQL_PORT", "MYSQL_ROOT_PASSWORD", "COMPOSE_PROJECT_NAME", "MYSQL_PROT"},
-            {"MYSQL_PORT", "MYSQL_ROOT_PASSWORD", "COMPOSE_PROJECT_NAME"},
-        )
-        self.assertEqual(unknown, ["MYSQL_PROT"])
+    def test_validate_host_accepts_ipv4_and_rejects_bad_labels(self) -> None:
+        self.assertIsNone(preflight.validate_host("INFRA_HOST", ""))
+        self.assertIsNone(preflight.validate_host("INFRA_HOST", "192.168.1.10"))
+        self.assertIsNone(preflight.validate_host("INFRA_HOST", "host.docker.internal"))
+        for bad in ("-lead.example", "trail-.example", "a..b", "bad host", "host:8080"):
+            self.assertIsNotNone(preflight.validate_host("INFRA_HOST", bad), bad)
 
     def test_fixed_port_conflict_has_specific_hint(self) -> None:
         issues = preflight.check_ports(

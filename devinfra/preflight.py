@@ -9,6 +9,7 @@ import ipaddress
 import os
 import re
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -19,6 +20,7 @@ from .envfile import (
     SlotSpec,
     Spec,
     compose_var_defaults,
+    iter_strings,
     parse_dotenv,
     render_example,
     weak_secret_reason,
@@ -119,19 +121,7 @@ def reverse_dependents(
 
 
 def _referenced_vars(node: Any) -> set[str]:
-    if isinstance(node, str):
-        return set(_VAR_REF_RE.findall(node))
-    if isinstance(node, dict):
-        out: set[str] = set()
-        for v in node.values():
-            out |= _referenced_vars(v)
-        return out
-    if isinstance(node, list):
-        out = set()
-        for v in node:
-            out |= _referenced_vars(v)
-        return out
-    return set()
+    return {m.group(1) for text in iter_strings(node) for m in _VAR_REF_RE.finditer(text)}
 
 
 def required_secrets_for(raw_services: dict[str, Any], names: list[str], spec: Spec) -> list[str]:
@@ -188,12 +178,9 @@ def validate_host(name: str, value: str) -> str | None:
         return None
     if len(value) > 253 or not _HOSTNAME_RE.match(value):
         return f"{name} 必须是合法主机名或 IPv4（不能含空白、/、: 等字符）"
+    # 能走到这里的不可能是含 .. 或 - 开头的合法 IPv4，无需再 try IPv4Address 兜底
     if ".." in value or any(lbl.startswith("-") or lbl.endswith("-") for lbl in value.split(".")):
-        try:
-            ipaddress.IPv4Address(value)
-            return None
-        except ValueError:
-            return f"{name} 主机名格式非法"
+        return f"{name} 主机名格式非法"
     return None
 
 
@@ -633,14 +620,7 @@ def compose_version_ok(version: str | None) -> bool:
     m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", version or "")
     if not m:
         return False
-    major, minor, patch = (int(g) if g else 0 for g in m.groups())
-    if major < 2:
-        return False
-    return (major, minor, patch) >= MIN_COMPOSE_VERSION
-
-
-def unknown_dotenv_keys(keys: set[str], known_vars: set[str]) -> list[str]:
-    return sorted(keys - set(known_vars))
+    return tuple(int(g or 0) for g in m.groups()) >= MIN_COMPOSE_VERSION
 
 
 # ==================== 阶段函数与编排入口（供 up / doctor 调用） ====================
@@ -698,44 +678,12 @@ def _template_issues(spec: Spec, defaults: dict[str, str]) -> list[Issue]:
     return []
 
 
-def _secret_stage(
-    spec: Spec,
-    cfg: dict[str, Any],
-    raw: dict[str, Any],
-    scope: list[str],
-    dotenv: dict[str, str],
-    strict: bool,
-) -> tuple[list[Issue], dict[str, str]]:
-    """返回 (密钥问题列表, 全部已知密钥有效值映射供 doctor MySQL 验密复用)。"""
-    secret_values = service_secret_values(cfg, raw, set(spec.secret_names))
-    for name in spec.secret_names:
-        if not secret_values.get(name):
-            secret_values[name] = os.environ.get(name) or dotenv.get(name) or ""
-    needed = required_secrets_for(raw, scope, spec) if strict else list(spec.secret_names)
-    return check_secrets(secret_values, spec.secrets, needed), secret_values
-
-
-def _slot_stage(
-    spec: Spec,
-    cfg: dict[str, Any],
-    active_names: set[str],
-    targets: list[str] | None,
-    strict: bool,
-) -> list[Issue]:
-    out = check_slot_members(spec.slots, set(cfg))
-    active = (active_names | set(targets or [])) if strict else active_names
-    out += check_slots(spec.slots, active, strict=strict)
-    return out
-
-
 def _image_volume_stage(cfg: dict[str, Any], scope: list[str]) -> list[Issue]:
     vol_scope = [s for s in scope if s in cfg]
     imgs = {s: str(cfg[s].get("image", "")) for s in vol_scope}
-    out = check_images(imgs)
-    out += check_anonymous_volumes(
+    return check_images(imgs) + check_anonymous_volumes(
         {s: cfg[s] for s in vol_scope}, docker.image_volumes_batch(list(imgs.values()))
     )
-    return out
 
 
 def _port_bindings(
@@ -886,7 +834,7 @@ def run_checks(
     known_vars = (
         set(defaults) | _referenced_vars(raw) | set(spec.secret_names) | {"COMPOSE_PROJECT_NAME"}
     )
-    unknown_keys = unknown_dotenv_keys(set(dotenv), known_vars)
+    unknown_keys = sorted(set(dotenv) - known_vars)
     if unknown_keys:
         issues.append(
             Issue(
@@ -914,9 +862,16 @@ def run_checks(
     scope = targets if strict and targets else sorted(cfg)
 
     # 6. 密钥、互斥槽位、镜像与匿名卷
-    secret_issues, secret_values = _secret_stage(spec, cfg, raw, scope, dotenv, strict)
-    issues += secret_issues
-    issues += _slot_stage(spec, cfg, active_names, targets, strict)
+    secret_values = service_secret_values(cfg, raw, set(spec.secret_names))
+    for name in spec.secret_names:
+        if not secret_values.get(name):
+            secret_values[name] = os.environ.get(name) or dotenv.get(name) or ""
+    needed = required_secrets_for(raw, scope, spec) if strict else list(spec.secret_names)
+    issues += check_secrets(secret_values, spec.secrets, needed)
+
+    slot_active = (active_names | set(targets or [])) if strict else active_names
+    issues += check_slot_members(spec.slots, set(cfg))
+    issues += check_slots(spec.slots, slot_active, strict=strict)
     issues += _image_volume_stage(cfg, scope)
 
     # 7. 端口与内存（--force 只跳过这两项）
@@ -937,11 +892,11 @@ def run_checks(
     return issues
 
 
-def format_issues(issues: list[Issue]) -> str:
+def format_issues(issues: list[Issue], secrets: Iterable[str] = ()) -> str:
     lines: list[str] = []
     for i in issues:
         icon = "❌" if i.level == "FAIL" else "⚠️ "
-        lines.append(f"{icon} {i.message}")
+        lines.append(f"{icon} {docker.redact(i.message, secrets)}")
         if i.fix:
-            lines.append(f"   建议：{i.fix}")
+            lines.append(f"   建议：{docker.redact(i.fix, secrets)}")
     return "\n".join(lines)

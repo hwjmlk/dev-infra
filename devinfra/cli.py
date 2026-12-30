@@ -41,14 +41,7 @@ def _known_secret_values() -> list[str]:
 
 def _print_issues(issues: list[preflight.Issue]) -> tuple[int, int]:
     if issues:
-        secrets = _known_secret_values()
-        safe = [
-            preflight.Issue(
-                i.level, docker.redact(i.message, secrets), docker.redact(i.fix, secrets)
-            )
-            for i in issues
-        ]
-        print(preflight.format_issues(safe), file=sys.stderr)
+        print(preflight.format_issues(issues, _known_secret_values()), file=sys.stderr)
     fails = sum(1 for i in issues if i.level == "FAIL")
     warns = len(issues) - fails
     return fails, warns
@@ -418,12 +411,9 @@ def main(argv: list[str] | None = None) -> int:
     ns = parser.parse_args(args)
     try:
         return int(ns.func(ns))
-    except UsageError as exc:
-        print(f"❌ {docker.redact(str(exc), _known_secret_values())}", file=sys.stderr)
-        return 2
     except DevError as exc:
         print(f"❌ {docker.redact(str(exc), _known_secret_values())}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(exc, UsageError) else 1
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr)
         return 130

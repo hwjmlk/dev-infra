@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -381,8 +382,6 @@ def mysql_auth_ok(container_name: str, password: str) -> bool | None:
     绝不可用 mysqladmin ping 验密：错误密码它也返回退出码 0。
     密码只经 MYSQL_PWD 环境传递，不进 argv。
     """
-    env = _subprocess_env()
-    env["MYSQL_PWD"] = password
     argv = [
         "docker",
         "exec",
@@ -400,15 +399,8 @@ def mysql_auth_ok(container_name: str, password: str) -> bool | None:
         "SELECT 1",
     ]
     try:
-        proc = subprocess.run(
-            argv,
-            env=env,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=8,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        proc = run(argv, timeout=8, extra_env={"MYSQL_PWD": password})
+    except DevError:
         return None
     if proc.returncode == 0:
         return True
@@ -418,7 +410,7 @@ def mysql_auth_ok(container_name: str, password: str) -> bool | None:
     return None
 
 
-def redact(text: str, secrets: list[str]) -> str:
+def redact(text: str, secrets: Iterable[str]) -> str:
     """把错误输出里出现的密钥原文替换为 ********。
 
     只替换长度 >= 8 的值：短弱口令（如 1、33）若做全局子串替换会把端口和行号打花。

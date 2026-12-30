@@ -150,6 +150,23 @@ class PassthroughAndParserTest(unittest.TestCase):
         self.assertEqual(got[9090], [("::1", "python", "123")])
         self.assertEqual(got[6379], [("*", "python", "123")])
 
+    def test_mysql_auth_ok_reuses_run_with_env_password(self) -> None:
+        pwd = "test-only-pwd-123456"
+        cases = [
+            (0, "", True),
+            (1, "ERROR 1045 (28000): Access denied", False),
+            (2, "ERROR 2003: Can't connect", None),
+        ]
+        for rc, stderr, expected in cases:
+            proc = subprocess.CompletedProcess([], rc, stdout="", stderr=stderr)
+            with patch.object(docker, "run", return_value=proc) as m_run:
+                self.assertIs(docker.mysql_auth_ok("mysql-1", pwd), expected)
+                argv, kw = m_run.call_args
+                self.assertNotIn(pwd, " ".join(argv[0]))
+                self.assertEqual(kw["extra_env"], {"MYSQL_PWD": pwd})
+        with patch.object(docker, "run", side_effect=DevError("timeout")):
+            self.assertIsNone(docker.mysql_auth_ok("mysql-1", pwd))
+
 
 if __name__ == "__main__":
     unittest.main()
