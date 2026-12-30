@@ -658,7 +658,18 @@ def run_checks(
         )
 
     scope = targets if strict and targets else sorted(cfg)
-    running_map = docker.project_containers()
+    try:
+        running_map = docker.project_containers()
+    except DevError as exc:
+        # 容器状态是互斥/内存/反向依赖保护的事实源；读取失败必须短路，不能当成“0 个运行容器”放行
+        issues.append(
+            Issue(
+                "FAIL",
+                f"无法读取本项目容器状态，保护性检查已中止：{exc}",
+                "确认 Docker daemon 正常后重试；状态未知时不降级放行",
+            )
+        )
+        return issues
     active_names = {
         s for s, info in running_map.items() if info["state"] in ACTIVE_STATES and s in cfg
     }
@@ -693,20 +704,30 @@ def run_checks(
                 if pub.isdigit() and int(pub) > 0 and target > 0:
                     bindings.append((s, int(pub), hints.get((s, target), "")))
 
-        published = docker.published_ports()
-        docker_owners = docker_owner_map(published)
-        owned = project_owned_ports(published, running_map, docker.project_name())
+        try:
+            published = docker.published_ports()
+        except DevError as exc:
+            issues.append(
+                Issue(
+                    "FAIL",
+                    f"无法读取 Docker 端口映射，端口冲突检查已中止：{exc}",
+                    "确认 Docker daemon 正常后重试；状态未知时不放行端口冲突检查",
+                )
+            )
+        else:
+            docker_owners = docker_owner_map(published)
+            owned = project_owned_ports(published, running_map, docker.project_name())
 
-        listeners = docker.port_listeners()
-        candidate_ports = {b[1] for b in bindings}
-        connectable_ports = {
-            p for p in candidate_ports if p not in owned and docker.port_connectable(p)
-        }
-        busy = external_busy_ports(
-            candidate_ports, bind_addr, listeners, docker_owners, owned, connectable_ports
-        )
-        all_taken = set(listeners or {}) | set(docker_owners) | set(owned) | connectable_ports
-        issues += check_ports(bindings, busy, owned, taken=all_taken)
+            listeners = docker.port_listeners()
+            candidate_ports = {b[1] for b in bindings}
+            connectable_ports = {
+                p for p in candidate_ports if p not in owned and docker.port_connectable(p)
+            }
+            busy = external_busy_ports(
+                candidate_ports, bind_addr, listeners, docker_owners, owned, connectable_ports
+            )
+            all_taken = set(listeners or {}) | set(docker_owners) | set(owned) | connectable_ports
+            issues += check_ports(bindings, busy, owned, taken=all_taken)
 
         budget_svcs = (active_names | set(scope)) if strict else active_names
         svc_mem = {s: int(cfg[s].get("mem_limit") or 0) for s in budget_svcs}

@@ -15,6 +15,8 @@
   `mkdir -p ~/.docker/cli-plugins && ln -sf /Applications/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose ~/.docker/cli-plugins/docker-compose`。
 - `./dev` 的所有内部 compose 命令都显式传 `-p <项目名>` 并剥离环境变量 `COMPOSE_PROJECT_NAME`（包括 `./dev compose -- ...`），
   防止 shell 或 `.env` 里残留的 `COMPOSE_PROJECT_NAME` 把 `down -v` 指到别的项目而误删容器与数据卷。
+  `./dev compose` 还会拒绝后置 `-p`/`--project-name`、`-f`/`--file`、`--project-directory` 覆盖参数（返回退出码 2），
+  需要跨项目或换编排文件时请直接执行原生 `docker compose`。
 
 ## RocketMQ
 

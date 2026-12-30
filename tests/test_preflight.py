@@ -380,6 +380,63 @@ class RunChecksWiringTest(unittest.TestCase):
             )
         )
 
+    def test_container_state_failure_blocks_with_single_root_fail(self) -> None:
+        issues = self._run_with_probe_failure("project_containers")
+        fails = [i for i in issues if i.level == "FAIL"]
+        self.assertTrue(any("容器状态" in i.message for i in fails))
+
+    def test_published_ports_failure_reports_fail_without_blocking_memory(self) -> None:
+        issues = self._run_with_probe_failure("published_ports")
+        self.assertTrue(any(i.level == "FAIL" and "端口映射" in i.message for i in issues))
+        # 容器状态读取正常时不应把内存检查一起短路掉
+        self.assertFalse(any("无法读取本项目容器状态" in i.message for i in issues))
+
+    def _run_with_probe_failure(self, probe_name: str) -> list[preflight.Issue]:
+        from devinfra.docker import DevError
+
+        def boom() -> object:
+            raise DevError("simulated docker ps failure")
+
+        spec = Spec(secrets={"MYSQL_ROOT_PASSWORD": SecretSpec("MYSQL_ROOT_PASSWORD")}, slots={})
+        services = {
+            "mysql": {
+                "image": "mysql:8.4.13",
+                "ports": [{"published": "3306", "target": 3306}],
+                "mem_limit": "1073741824",
+            }
+        }
+        raw_services = {
+            "mysql": {"environment": {"MYSQL_ROOT_PASSWORD": "${MYSQL_ROOT_PASSWORD:-}"}}
+        }
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("", encoding="utf-8")
+            env_path.chmod(0o600)
+            ex_path = Path(td) / ".env.example"
+            ex_path.write_text(preflight.render_example(spec, {}), encoding="utf-8")
+            with (
+                patch.object(preflight, "DOTENV_PATH", env_path),
+                patch.object(preflight, "EXAMPLE_PATH", ex_path),
+                patch.object(preflight, "compose_var_defaults", return_value={}),
+                patch.dict("os.environ", {}, clear=True),
+                patch.multiple(
+                    preflight.docker,
+                    compose_version=lambda: "2.29.7",
+                    docker_mem_total=lambda: 8 * 1024**3,
+                    compose_config=lambda raw=False: {
+                        "services": raw_services if raw else services
+                    },
+                    compose_env=lambda: {"MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1"},
+                    project_containers=boom if probe_name == "project_containers" else lambda: {},
+                    published_ports=boom if probe_name == "published_ports" else lambda: [],
+                    image_volumes_batch=lambda refs: {},
+                    port_listeners=lambda: {},
+                    port_connectable=lambda port: False,
+                    project_name=lambda: "dev-infra",
+                ),
+            ):
+                return preflight.run_checks(spec, targets=["mysql"], strict=True)
+
     def test_missing_compose_short_circuits_without_cascading(self) -> None:
         spec = Spec(secrets={"MYSQL_ROOT_PASSWORD": SecretSpec("MYSQL_ROOT_PASSWORD")}, slots={})
         with (

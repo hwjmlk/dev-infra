@@ -93,6 +93,13 @@ n_alive="$(docker ps --filter "label=com.docker.compose.project=${PROJECT}" --fo
   | grep -cE "^${PROJECT}-(redis|caddy)-" || true)"
 [ "${n_alive}" -eq 2 ] || { echo "❌ COMPOSE_PROJECT_NAME 环境覆盖影响到了其它项目容器"; exit 1; }
 
+if ./dev compose -- -p "${OTHER_PROJECT}" ps >compose_override.log 2>&1; then
+  echo "❌ ./dev compose 后置 -p 覆盖未被拒绝"
+  exit 1
+fi
+grep -q "禁止传入" compose_override.log || { cat compose_override.log; exit 1; }
+rm -f compose_override.log
+
 echo "==> 启动 mongo-express（自动带起 mongodb）并验证反向依赖保护"
 ./dev up mongo-express --wait-timeout 240
 if ./dev down mongodb >mongo_dep.log 2>&1; then

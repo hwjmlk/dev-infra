@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from devinfra import docker
+from devinfra.docker import DevError
 
 
 class ProjectNameIsolationTest(unittest.TestCase):
@@ -43,6 +44,16 @@ class ProjectNameIsolationTest(unittest.TestCase):
         self.assertEqual(len(seen_envs), 2)
         for env in seen_envs:
             self.assertNotIn("COMPOSE_PROJECT_NAME", env)
+
+
+class DockerQueryFailureTest(unittest.TestCase):
+    def test_container_state_queries_fail_closed_on_nonzero_rc(self) -> None:
+        failed = subprocess.CompletedProcess(["docker"], 1, "", "daemon error")
+        with patch.object(docker, "run", return_value=failed):
+            with self.assertRaises(DevError):
+                docker.project_containers()
+            with self.assertRaises(DevError):
+                docker.published_ports()
 
 
 class PortListenersParseTest(unittest.TestCase):

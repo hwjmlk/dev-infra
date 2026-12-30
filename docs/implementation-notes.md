@@ -60,9 +60,13 @@
   子进程 env，一旦 `config` 与 `up` 某处注入不一致，Compose 算出的 `config-hash` 就会假漂移。现在派生逻辑已删，
   只在 doctor 里 WARN 提醒用户在 `.env` 显式写 `NACOS_GRPC_PORT`；容器重建与否交给 Compose 原生 config-hash。
 - **项目名由命令行 `-p` 硬锁定，不依赖 `COMPOSE_PROJECT_NAME` 约束**：`compose_base()` 固定带 `-p project_name()`，
-  `run()` / `passthrough()` 的子进程环境统一经 `_subprocess_env()` 剥离 `COMPOSE_PROJECT_NAME`，`_cmd_compose` 也显式带 `-p`。
-  Compose 中 `-p` 优先级高于环境变量与 `.env` 里的 `COMPOSE_PROJECT_NAME`（冒烟脚本已用 `.env` + 环境变量同时注入实测验证）。
-  因此 `check_hosts` 对该变量只给 WARN 提醒删除，不再作为 FAIL 阻断；历史教训：仅靠预检拦 `up` 根本拦不住不带预检的 `down -v`。
+  `run()` / `passthrough()` 的子进程环境统一经 `_subprocess_env()` 剥离 `COMPOSE_PROJECT_NAME`。`_cmd_compose` 除显式带 `-p` 外，
+  还会拒绝用户参数里的 `-p`/`--project-name`、`-f`/`--file`、`--project-directory`（含 `-pfoo` 与 `--opt=val` 形式）——因为 Compose
+  全局参数后者覆盖前者，若不拦截，后置 `-p` 就能让 `./dev compose` 跨到别的项目执行 `down -v`。
+  Compose 中 `-p` 优先级高于环境变量与 `.env` 里的 `COMPOSE_PROJECT_NAME`，因此 `check_hosts` 对该变量只给 WARN 提醒删除。
+- **运行中容器与端口状态查询失败必须 fail-closed**：`docker.project_containers()` / `published_ports()` 遇到 `docker ps`
+  非零退出码直接抛 `DevError`，绝不返回空列表冒充“没有运行中的容器”。`_guard_running_deps` 因此中止 `stop`/`rm`；
+  `run_checks` 捕获容器状态读取失败时输出单条根因 FAIL 并短路后续依赖活跃状态的检查，端口映射读取失败只跳过端口检查、保留内存检查。
 - **“活跃容器”统一用 `preflight.ACTIVE_STATES`（`running`/`restarting`/`paused`）**：只认 `state == "running"` 会漏掉
   正在重启或已暂停但仍占端口/内存的容器，导致槽位冲突、反向依赖保护和 doctor 端口检查误判放行。`_cmd_restart` 不带目标
   时也用它筛出要重启的服务（原生 `docker compose restart` 不带参数会把已停掉的 core 服务重新拉起）。

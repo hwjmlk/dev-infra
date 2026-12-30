@@ -56,7 +56,7 @@ Compose 不擅长的事：**生成强随机密钥、启动前预检/体检、安
 | `./dev doctor` | 全量体检：密钥、端口、内存、互斥、匿名卷、MySQL 实际密码一致性、`.env.example` 同步、`.env` 未识别变量、Compose 版本；有 FAIL 时退出码为 1 |
 | `./dev env` | 列出有效变量值（密钥脱敏为 `********`，未显式设置的端口变量显示 compose 默认值） |
 | `./dev clean [--yes]` | 删除全部容器、网络与**数据卷**（不可逆，保留 `.env`）；非交互环境必须加 `--yes` |
-| `./dev compose -- <参数...>` | 不注入 profile、不设超时，固定项目名（自动带 `-p`）透传 `docker compose` |
+| `./dev compose -- <参数...>` | 透传本项目 `docker compose` 子命令（固定 `-p` 与 `compose.yaml`、不注入 profile、不设超时）；拒绝 `-p`/`--project-name`、`-f`/`--file`、`--project-directory` 覆盖参数，跨项目或换编排文件请直接运行原生 `docker compose` |
 
 ## 关键概念
 
@@ -74,7 +74,7 @@ Compose 不擅长的事：**生成强随机密钥、启动前预检/体检、安
 若 Compose 插件缺失、daemon 未启动或 `compose config` 解析失败，预检只报这一根因 FAIL 并短路，不会级联误报“未识别变量”或密钥问题。
 端口冲突按**绑定地址重叠**判断（例如某进程只监听局域网网卡 IP 不会误判为占用 `127.0.0.1`），并在 lsof 漏报时用连接探测兜底；
 占用服务状态为 `restarting` / `paused` 的容器同样计入活跃占用。`COMPOSE_PROJECT_NAME` 不会生效：所有内部 compose 调用都用 `-p`
-固定项目名并剥离该环境变量，仅给出 WARN 提醒清理。`--force` 只跳过端口与内存预算检查，安全项照常拦截。端口被占用时会指出
+固定项目名并剥离该环境变量，仅给出 WARN 提醒清理。`./dev compose` 同样硬锁本项目名与 `compose.yaml`，禁止用户参数再覆盖项目或文件。`--force` 只跳过端口与内存预算检查，安全项照常拦截。端口被占用时会指出
 占用进程/Docker 容器（例如本机其它项目的 MySQL 占了 3306）并建议可用的替代端口变量值（如 `MYSQL_PORT=13306`）。
 
 **Web 服务器（Nginx / Caddy 二选一）**

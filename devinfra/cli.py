@@ -282,12 +282,33 @@ def _cmd_clean(ns: argparse.Namespace) -> int:
     return docker.passthrough(docker.compose_base(["*"]) + ["down", "-v", "--remove-orphans"])
 
 
+# docker compose 全局参数中可改变项目或编排文件归属的选项；透传时一律禁止覆盖。
+_COMPOSE_OVERRIDE_LONG = ("--project-name", "--project-directory", "--file")
+
+
+def _has_compose_override(args: list[str]) -> bool:
+    for token in args:
+        if token in ("-p", "-f") or token in _COMPOSE_OVERRIDE_LONG:
+            return True
+        if any(token.startswith(f"{name}=") for name in _COMPOSE_OVERRIDE_LONG):
+            return True
+        # -pfoo / -ffoo 连写形式（排除 -- 开头的长选项）
+        if not token.startswith("--") and token.startswith(("-p", "-f")):
+            return True
+    return False
+
+
 def _cmd_compose(ns: argparse.Namespace) -> int:
     args = list(ns.args)
     if args and args[0] == "--":
         args = args[1:]
     if not args:
         raise UsageError("用法：./dev compose -- <docker compose 参数...>")
+    if _has_compose_override(args):
+        raise UsageError(
+            "./dev compose 固定本项目名与 compose.yaml，禁止传入 -p/--project-name、"
+            "-f/--file、--project-directory 覆盖参数；跨项目操作请直接使用 docker compose"
+        )
     # 不注入 profile、不设超时，原样透传（如 build / config --services / events）；
     # 显式 -p 固定项目名并剥离环境 COMPOSE_PROJECT_NAME，避免 down -v 误伤其它项目
     return docker.passthrough(["docker", "compose", "-p", docker.project_name()] + args)
@@ -378,7 +399,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_clean)
 
     p = sub.add_parser(
-        "compose", help="透传 docker compose 命令（固定 -p 项目名、不注入 profile、不设超时）"
+        "compose",
+        help="透传 docker compose 命令（固定项目名与 compose.yaml、禁传 -p/-f 覆盖项、不设超时）",
     )
     p.add_argument("args", nargs=argparse.REMAINDER, help="docker compose 参数（放在 -- 之后）")
     p.set_defaults(func=_cmd_compose)

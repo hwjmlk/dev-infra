@@ -210,7 +210,8 @@ def published_ports() -> list[tuple[int, str, str]]:
     )
     out: list[tuple[int, str, str]] = []
     if proc.returncode != 0:
-        return out
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise DevError(f"docker ps 读取端口映射失败：{detail}")
     for line in proc.stdout.splitlines():
         ports_str, _, rest = line.partition("\t")
         name, _, project = rest.partition("\t")
@@ -235,7 +236,8 @@ def project_containers() -> dict[str, dict[str, str]]:
     )
     out: dict[str, dict[str, str]] = {}
     if proc.returncode != 0:
-        return out
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise DevError(f"docker ps 读取项目容器状态失败：{detail}")
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) == 3 and parts[0]:

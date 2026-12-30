@@ -54,6 +54,35 @@ class CliBehaviorTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(captured, [["docker", "compose", "-p", "dev-infra", "down", "-v"]])
 
+    def test_compose_passthrough_rejects_project_and_file_overrides(self) -> None:
+        bad_args = [
+            ["-p", "other", "down", "-v"],
+            ["-pother", "down"],
+            ["--project-name", "other", "ps"],
+            ["--project-name=other", "ps"],
+            ["-f", "other.yaml", "up"],
+            ["-fother.yaml", "ps"],
+            ["--file=other.yaml", "ps"],
+            ["--project-directory", "/tmp/other", "down"],
+            ["--project-directory=/tmp/other", "ps"],
+        ]
+        for extra in bad_args:
+            with (
+                self.subTest(extra=extra),
+                patch.object(docker, "passthrough") as m_pass,
+                patch("sys.stderr", new=io.StringIO()),
+            ):
+                self.assertEqual(main(["compose", "--", *extra]), 2)
+                m_pass.assert_not_called()
+
+    def test_compose_passthrough_allows_ordinary_compose_flags(self) -> None:
+        with (
+            patch.object(docker, "passthrough", return_value=0) as m_pass,
+            patch.object(docker, "project_name", return_value="dev-infra"),
+        ):
+            self.assertEqual(main(["compose", "--", "--profile", "mq", "ps", "-a"]), 0)
+        m_pass.assert_called_once()
+
     def test_restart_without_targets_only_restarts_running_services(self) -> None:
 
         containers = {
@@ -73,6 +102,22 @@ class CliBehaviorTest(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         restarted = captured[0][captured[0].index("restart") + 1 :]
         self.assertEqual(restarted, ["kafka", "redis"])
+
+    def test_down_aborts_without_passthrough_when_container_query_fails(self) -> None:
+        services = {
+            "mongodb": {},
+            "mongo-express": {"depends_on": {"mongodb": {"condition": "service_healthy"}}},
+        }
+        with (
+            patch.object(docker, "compose_config", return_value={"services": services}),
+            patch.object(
+                docker, "project_containers", side_effect=docker.DevError("docker ps failed")
+            ),
+            patch.object(docker, "passthrough") as m_pass,
+            patch("sys.stderr", new=io.StringIO()),
+        ):
+            self.assertEqual(main(["down", "mongodb"]), 1)
+        m_pass.assert_not_called()
 
     def test_restart_without_running_services_is_noop_success(self) -> None:
         from devinfra.cli import main
