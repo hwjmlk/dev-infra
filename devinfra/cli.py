@@ -107,6 +107,8 @@ def _do_up(
 
 
 def _cmd_init(ns: argparse.Namespace) -> int:
+    if ns.example and (ns.force or ns.rotate):
+        raise UsageError("--example 不能与 --force 或 --rotate 同时使用")
     spec = load_spec()
     if ns.example:
         path = write_example(spec)

@@ -133,5 +133,23 @@ class PortListenersParseTest(unittest.TestCase):
         self.assertTrue("Compose" in hint and len(hint) > 10)
 
 
+class PassthroughAndParserTest(unittest.TestCase):
+    def test_passthrough_wraps_oserror_as_deverror(self) -> None:
+        with (
+            patch("subprocess.run", side_effect=PermissionError("operation not permitted")),
+            self.assertRaises(DevError),
+        ):
+            docker.passthrough(["docker", "ps"])
+
+    def test_parse_lsof_listeners_handles_ipv4_ipv6_and_dedup(self) -> None:
+        output = (
+            "p123\ncpython\nn127.0.0.1:8080\nn[::1]:9090\nn*:6379\np123\ncpython\nn127.0.0.1:8080\n"
+        )
+        got = docker.parse_lsof_listeners(output)
+        self.assertEqual(got[8080], [("127.0.0.1", "python", "123")])
+        self.assertEqual(got[9090], [("::1", "python", "123")])
+        self.assertEqual(got[6379], [("*", "python", "123")])
+
+
 if __name__ == "__main__":
     unittest.main()

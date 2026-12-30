@@ -76,6 +76,8 @@ def passthrough(argv: list[str]) -> int:
         return subprocess.run(argv, cwd=ROOT, env=_subprocess_env()).returncode
     except FileNotFoundError:
         raise DevError(f"命令不存在：{argv[0]}") from None
+    except OSError as exc:
+        raise DevError(f"执行命令失败（{argv[0]}）：{exc}") from None
     except KeyboardInterrupt:
         return 130
 
@@ -227,9 +229,13 @@ def published_ports() -> list[PublishedPort]:
         items = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise DevError(f"docker inspect 输出不是合法 JSON：{exc}") from None
+    return published_from_inspect(items)
+
+
+def published_from_inspect(items: Any) -> list[PublishedPort]:
+    """纯函数：把 docker container inspect JSON 解析为 TCP 已发布端口列表（保留绑定 IP）。"""
     if not isinstance(items, list):
         raise DevError("docker inspect 输出不是容器数组")
-
     out: list[PublishedPort] = []
     for item in items:
         if not isinstance(item, dict):
@@ -288,9 +294,14 @@ def port_listeners() -> dict[int, list[tuple[str, str, str]]] | None:
         return None
     if proc.returncode not in (0, 1):
         return None
+    return parse_lsof_listeners(proc.stdout)
+
+
+def parse_lsof_listeners(output: str) -> dict[int, list[tuple[str, str, str]]]:
+    """纯函数：解析 `lsof -Fpcn` 字段输出为 端口 -> [(绑定 IP, 命令名, pid)]（去重保序）。"""
     listeners: dict[int, list[tuple[str, str, str]]] = {}
     pid = cmd = ""
-    for line in proc.stdout.splitlines():
+    for line in output.splitlines():
         if line.startswith("p"):
             pid = line[1:]
         elif line.startswith("c"):
@@ -360,7 +371,7 @@ def image_volumes_batch(refs: list[str]) -> dict[str, list[str]]:
     )
     lines = proc.stdout.splitlines()
     if proc.returncode == 0 and len(lines) == len(uniq):
-        return {ref: _parse_image_volumes_json(line) for ref, line in zip(uniq, lines)}
+        return {ref: _parse_image_volumes_json(line) for ref, line in zip(uniq, lines, strict=True)}
     return {ref: image_volumes(ref) for ref in uniq}
 
 

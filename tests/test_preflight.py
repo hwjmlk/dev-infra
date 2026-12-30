@@ -226,8 +226,7 @@ class RulesTest(unittest.TestCase):
     def test_unknown_dotenv_keys_catches_typos(self) -> None:
         unknown = preflight.unknown_dotenv_keys(
             {"MYSQL_PORT", "MYSQL_ROOT_PASSWORD", "COMPOSE_PROJECT_NAME", "MYSQL_PROT"},
-            {"MYSQL_PORT": "3306"},
-            {"MYSQL_ROOT_PASSWORD"},
+            {"MYSQL_PORT", "MYSQL_ROOT_PASSWORD", "COMPOSE_PROJECT_NAME"},
         )
         self.assertEqual(unknown, ["MYSQL_PROT"])
 
@@ -585,6 +584,20 @@ class RunChecksWiringTest(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].level, "FAIL")
         self.assertIn("invalid interpolation", issues[0].message)
+
+
+class DotenvReadErrorTest(unittest.TestCase):
+    def test_non_utf8_dotenv_raises_deverror(self) -> None:
+        from devinfra.docker import DevError
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / ".env"
+            p.write_bytes(b"MYSQL_PORT=\xff\xfe\n")
+            with (
+                patch.object(preflight, "DOTENV_PATH", p),
+                self.assertRaises(DevError),
+            ):
+                preflight.dotenv_values()
 
 
 if __name__ == "__main__":

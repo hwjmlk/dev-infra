@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import os
 import re
 import secrets
@@ -105,6 +106,12 @@ def load_spec(path: Path | None = None) -> Spec:
     if not isinstance(raw_secrets, dict) or not isinstance(raw_slots, dict):
         raise DevError("spec.toml 中 [secrets] 与 [slots] 必须是 table")
 
+    secrets_map = _parse_secret_specs(raw_secrets)
+    slots_map = _parse_slot_specs(raw_slots)
+    return Spec(secrets=secrets_map, slots=slots_map)
+
+
+def _parse_secret_specs(raw_secrets: dict[str, Any]) -> dict[str, SecretSpec]:
     secrets_map: dict[str, SecretSpec] = {}
     for name, meta in raw_secrets.items():
         if not isinstance(meta, dict):
@@ -144,6 +151,10 @@ def load_spec(path: Path | None = None) -> Spec:
             base64_min_bytes=b64_min,
         )
 
+    return secrets_map
+
+
+def _parse_slot_specs(raw_slots: dict[str, Any]) -> dict[str, SlotSpec]:
     slots_map: dict[str, SlotSpec] = {}
     for name, meta in raw_slots.items():
         if not isinstance(meta, dict) or not isinstance(meta.get("members"), list):
@@ -156,7 +167,7 @@ def load_spec(path: Path | None = None) -> Spec:
             name=name, members=members, label=label if isinstance(label, str) else ""
         )
 
-    return Spec(secrets=secrets_map, slots=slots_map)
+    return slots_map
 
 
 def is_placeholder_secret(value: str, spec: SecretSpec | None = None) -> bool:
@@ -290,9 +301,6 @@ def compose_var_defaults() -> dict[str, str]:
     for leaf in _iter_strings(raw_services):
         for m in _DEFAULT_REF_RE.finditer(leaf):
             defaults.setdefault(m.group(1), m.group(2))
-    defaults.setdefault("BIND_ADDR", "127.0.0.1")
-    defaults.setdefault("INFRA_HOST", "localhost")
-    defaults.setdefault("ROCKETMQ_HOST", "host.docker.internal")
     return defaults
 
 
@@ -302,7 +310,7 @@ def render_example(spec: Spec, defaults: dict[str, str] | None = None) -> str:
         "# ============================================================",
         "# dev-infra 环境变量模板（由 ./dev init --example 生成，勿手工与代码不同步）",
         "#",
-        "# 上方密钥占位不可直接用于启动；执行 ./dev init 会生成强随机密钥并写入 .env（0600）。",
+        "# 下方密钥占位不可直接用于启动；执行 ./dev init 会生成强随机密钥并写入 .env（0600）。",
         "# 下方可选变量默认全部注释，按需取消注释后修改。",
         "# 不要设置 COMPOSE_PROJECT_NAME：项目名由 compose.yaml 顶层 name 决定。",
         "# ============================================================",
@@ -333,23 +341,26 @@ def render_example(spec: Spec, defaults: dict[str, str] | None = None) -> str:
 
 
 def write_atomic(path: Path, content: str, mode: int) -> None:
-    """先写同目录临时文件再原子替换，防止写一半崩溃留下截断的 .env。"""
+    """先写同目录临时文件再原子替换；纯文件操作，不掺杂 compose 缓存副作用，fd 在所有异常分支关闭。"""
     try:
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
     except OSError as exc:
         raise DevError(f"创建临时文件失败：{exc}") from None
+    fd_owned = True
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False  # fd 所有权移交 handle，退出 with 时统一关闭
+        with handle:
             handle.write(content)
         os.replace(tmp, path)  # 原子替换目录项（inode 变为新临时文件），0600/0644 权限随之生效
     except OSError as exc:
-        try:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
             os.unlink(tmp)
-        except OSError:
-            pass
         raise DevError(f"写入 {path.name} 失败：{exc}") from None
-    clear_config_cache()
 
 
 def write_example(spec: Spec, defaults: dict[str, str] | None = None) -> Path:
@@ -409,4 +420,5 @@ def init_env(
             + text
         )
     write_atomic(DOTENV_PATH, text, 0o600)
+    clear_config_cache()
     return generated, kept, rotated

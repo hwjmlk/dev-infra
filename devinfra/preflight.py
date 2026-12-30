@@ -484,7 +484,13 @@ def dotenv_values() -> dict[str, str]:
     """读取 .env 原始键值（复用 envfile.parse_dotenv，保证与 init 解析规则完全一致）。"""
     if not DOTENV_PATH.is_file():
         return {}
-    return parse_dotenv(DOTENV_PATH.read_text(encoding="utf-8-sig"))
+    try:
+        text = DOTENV_PATH.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise DevError(f"读取 {DOTENV_PATH.name} 失败：{exc}") from None
+    except UnicodeDecodeError as exc:
+        raise DevError(f"{DOTENV_PATH.name} 不是合法 UTF-8 编码：{exc}") from None
+    return parse_dotenv(text)
 
 
 def host_settings(
@@ -633,14 +639,197 @@ def compose_version_ok(version: str | None) -> bool:
     return (major, minor, patch) >= MIN_COMPOSE_VERSION
 
 
-def unknown_dotenv_keys(
-    keys: set[str], defaults: dict[str, str], secret_names: set[str]
-) -> list[str]:
-    known = set(defaults) | set(secret_names) | {"COMPOSE_PROJECT_NAME"}
-    return sorted(keys - known)
+def unknown_dotenv_keys(keys: set[str], known_vars: set[str]) -> list[str]:
+    return sorted(keys - set(known_vars))
 
 
-# ==================== 编排入口（供 up / doctor 调用） ====================
+# ==================== 阶段函数与编排入口（供 up / doctor 调用） ====================
+
+
+def _compose_hard_prerequisites() -> tuple[list[Issue], int | None]:
+    """Compose 插件、版本与 daemon 内存硬前置；返回 (问题列表, 内存字节数)，有问题时调用方短路。"""
+    version = docker.compose_version()
+    if version is None:
+        return (
+            [
+                Issue(
+                    "FAIL",
+                    "docker compose 子命令不可用（Compose 插件未安装或未接入当前 docker CLI），并非 compose.yaml 写错",
+                    docker.compose_missing_hint(),
+                )
+            ],
+            None,
+        )
+    if not compose_version_ok(version):
+        min_ver = ".".join(str(x) for x in MIN_COMPOSE_VERSION)
+        return (
+            [
+                Issue(
+                    "FAIL",
+                    f"Docker Compose 版本过旧：{version}（需 >= {min_ver}，支持 2.x 与 5.x）",
+                    "升级 Docker Desktop / Kiri 或 Compose 插件",
+                )
+            ],
+            None,
+        )
+    mem_total = docker.docker_mem_total()
+    if mem_total is None:
+        return [Issue("FAIL", "无法连接 Docker daemon", "启动 Docker Desktop / Kiri 后重试")], None
+    return [], mem_total
+
+
+def _template_issues(spec: Spec, defaults: dict[str, str]) -> list[Issue]:
+    if not EXAMPLE_PATH.is_file():
+        return [Issue("WARN", "缺少 .env.example 模板", "运行 ./dev init --example 生成")]
+    try:
+        current = EXAMPLE_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [
+            Issue("WARN", f"无法读取 .env.example：{exc}", "运行 ./dev init --example 重新生成")
+        ]
+    if current != render_example(spec, defaults):
+        return [
+            Issue(
+                "WARN",
+                ".env.example 与 spec.toml / compose.yaml 不同步",
+                "运行 ./dev init --example 重新生成（CI 会校验 git diff）",
+            )
+        ]
+    return []
+
+
+def _secret_stage(
+    spec: Spec,
+    cfg: dict[str, Any],
+    raw: dict[str, Any],
+    scope: list[str],
+    dotenv: dict[str, str],
+    strict: bool,
+) -> tuple[list[Issue], dict[str, str]]:
+    """返回 (密钥问题列表, 全部已知密钥有效值映射供 doctor MySQL 验密复用)。"""
+    secret_values = service_secret_values(cfg, raw, set(spec.secret_names))
+    for name in spec.secret_names:
+        if not secret_values.get(name):
+            secret_values[name] = os.environ.get(name) or dotenv.get(name) or ""
+    needed = required_secrets_for(raw, scope, spec) if strict else list(spec.secret_names)
+    return check_secrets(secret_values, spec.secrets, needed), secret_values
+
+
+def _slot_stage(
+    spec: Spec,
+    cfg: dict[str, Any],
+    active_names: set[str],
+    targets: list[str] | None,
+    strict: bool,
+) -> list[Issue]:
+    out = check_slot_members(spec.slots, set(cfg))
+    active = (active_names | set(targets or [])) if strict else active_names
+    out += check_slots(spec.slots, active, strict=strict)
+    return out
+
+
+def _image_volume_stage(cfg: dict[str, Any], scope: list[str]) -> list[Issue]:
+    vol_scope = [s for s in scope if s in cfg]
+    imgs = {s: str(cfg[s].get("image", "")) for s in vol_scope}
+    out = check_images(imgs)
+    out += check_anonymous_volumes(
+        {s: cfg[s] for s in vol_scope}, docker.image_volumes_batch(list(imgs.values()))
+    )
+    return out
+
+
+def _port_bindings(
+    cfg: dict[str, Any], raw: dict[str, Any], check_svcs: list[str]
+) -> list[PortBinding]:
+    hints = port_var_hints(raw, check_svcs)
+    bindings: list[PortBinding] = []
+    for s in check_svcs:
+        for p in cfg[s].get("ports") or []:
+            if p.get("protocol", "tcp") != "tcp":
+                continue
+            pub = str(p.get("published") or "")
+            target = p.get("target")
+            target_port = (
+                target
+                if isinstance(target, int)
+                else (int(str(target)) if str(target).isdigit() else 0)
+            )
+            bip = str(p.get("host_ip") or "0.0.0.0")
+            if pub.isdigit() and int(pub) > 0 and target_port > 0:
+                bindings.append(PortBinding(s, int(pub), bip, hints.get((s, target_port), "")))
+    return bindings
+
+
+def _port_stage(
+    cfg: dict[str, Any],
+    raw: dict[str, Any],
+    check_svcs: list[str],
+    running_map: dict[str, dict[str, str]],
+) -> list[Issue]:
+    bindings = _port_bindings(cfg, raw, check_svcs)
+    try:
+        published = docker.published_ports()
+    except DevError as exc:
+        return [
+            Issue(
+                "FAIL",
+                f"无法读取 Docker 端口映射，端口冲突检查已中止：{exc}",
+                "确认 Docker daemon 正常后重试；状态未知时不放行端口冲突检查",
+            )
+        ]
+    project = docker.project_name()
+    docker_owners = external_docker_owners(published, project)
+    owned = project_owned_ports(published, running_map, project)
+    listeners = docker.port_listeners()
+    connectable: set[tuple[int, str]] = set()
+    for b in bindings:
+        if any(op == b.port and bind_ips_overlap(oip, b.bind_ip) for op, oip, _ in owned):
+            continue
+        host = b.bind_ip.strip("[]")
+        probe_host = "127.0.0.1" if host in ("", "*", "0.0.0.0", "::") else host
+        if docker.port_connectable(b.port, probe_host):
+            connectable.add((b.port, b.bind_ip))
+    busy = external_busy_ports(bindings, listeners, docker_owners, owned, connectable)
+    # 把本次目标服务的候选端口也计入 unavailable，防止给 A 的建议端口撞上 B 的空闲目标端口
+    all_taken = set(listeners or {}) | {p.port for p in published} | {b.port for b in bindings}
+    return check_ports(bindings, busy, owned, taken=all_taken)
+
+
+def _doctor_extra_stage(
+    secret_values: dict[str, str],
+    active_names: set[str],
+    running_map: dict[str, dict[str, str]],
+    dotenv: dict[str, str],
+    rmq_host: str,
+) -> list[Issue]:
+    out: list[Issue] = []
+    mysql_pw = secret_values.get("MYSQL_ROOT_PASSWORD", "")
+    if "mysql" in active_names and mysql_pw:
+        ok = docker.mysql_auth_ok(running_map["mysql"]["name"], mysql_pw)
+        if ok is False:
+            out.append(
+                Issue(
+                    "WARN",
+                    "运行中的 MySQL 实际 root 密码与 .env 中 MYSQL_ROOT_PASSWORD 不一致",
+                    "若不需要保留本地数据：./dev down 后删除 mysql-data 卷（docker volume rm dev-infra_mysql-data），"
+                    "再用 ./dev init --force --rotate 生成新密码并 ./dev up mysql",
+                )
+            )
+    # 仅显式配置了 ROCKETMQ_HOST 或 broker 正在运行才检查解析（默认 host.docker.internal 宿主不必可解析）
+    rmq_explicit = bool(os.environ.get("ROCKETMQ_HOST") or dotenv.get("ROCKETMQ_HOST"))
+    if (
+        (rmq_explicit or "rocketmq-broker" in active_names)
+        and rmq_host
+        and not docker.host_resolvable(rmq_host)
+    ):
+        out.append(
+            Issue(
+                "WARN",
+                f"宿主机无法解析 ROCKETMQ_HOST={rmq_host}",
+                "在 /etc/hosts 添加解析记录，或将 ROCKETMQ_HOST 改为宿主机 LAN IP",
+            )
+        )
+    return out
 
 
 def run_checks(
@@ -651,9 +840,9 @@ def run_checks(
     force: bool = False,
 ) -> list[Issue]:
     """strict=True 为 up 预检（只查本次目标所需密钥/端口/内存）；strict=False 为 doctor 全量体检。"""
+    # 1. .env 文件权限与内容（本地检查；读取失败给单条根因，不带着空 dict 级联误报密钥缺失）
     issues: list[Issue] = []
-
-    # 1. .env 文件与权限（本地检查，不依赖 Docker）
+    dotenv: dict[str, str] = {}
     if not DOTENV_PATH.is_file():
         issues.append(Issue("FAIL", "缺少 .env 文件", "运行 ./dev init 生成强随机密钥（0600）"))
     else:
@@ -662,35 +851,19 @@ def run_checks(
             issues.append(
                 Issue("FAIL", f".env 权限过宽（{oct(mode)}），含明文密钥", "执行 chmod 600 .env")
             )
-    dotenv = dotenv_values()
+        try:
+            dotenv = dotenv_values()
+        except DevError as exc:
+            issues.append(Issue("FAIL", f".env 内容读取失败：{exc}", "确认 .env 为合法 UTF-8 文本"))
+            return issues
 
     # 2. Compose 与 Docker daemon 硬前置：失败即短路返回根因，绝不带着空配置继续级联误报
-    version = docker.compose_version()
-    if version is None:
-        issues.append(
-            Issue(
-                "FAIL",
-                "docker compose 子命令不可用（Compose 插件未安装或未接入当前 docker CLI），并非 compose.yaml 写错",
-                docker.compose_missing_hint(),
-            )
-        )
-        return issues
-    if not compose_version_ok(version):
-        issues.append(
-            Issue(
-                "FAIL",
-                f"Docker Compose 版本过旧：{version}（需 >= "
-                f"{'.'.join(str(x) for x in MIN_COMPOSE_VERSION)}，支持 2.x 与 5.x）",
-                "升级 Docker Desktop / Kiri 或 Compose 插件",
-            )
-        )
-        return issues
-    mem_total = docker.docker_mem_total()
-    if mem_total is None:
-        issues.append(Issue("FAIL", "无法连接 Docker daemon", "启动 Docker Desktop / Kiri 后重试"))
+    prereq_issues, mem_total = _compose_hard_prerequisites()
+    issues += prereq_issues
+    if prereq_issues or mem_total is None:
         return issues
 
-    # 3. 读取 compose 配置（任一失败即短路，避免用空 defaults 误判变量与密钥）
+    # 3. compose 插值与原始配置快照（任一失败即短路）
     try:
         cfg = docker.compose_config()["services"]
         raw = docker.compose_config(raw=True)["services"]
@@ -705,24 +878,15 @@ def run_checks(
         )
         return issues
 
-    if not EXAMPLE_PATH.is_file():
-        issues.append(Issue("WARN", "缺少 .env.example 模板", "运行 ./dev init --example 生成"))
-    else:
-        expected_example = render_example(spec, defaults)
-        if EXAMPLE_PATH.read_text(encoding="utf-8") != expected_example:
-            issues.append(
-                Issue(
-                    "WARN",
-                    ".env.example 与 spec.toml / compose.yaml 不同步",
-                    "运行 ./dev init --example 重新生成（CI 会校验 git diff）",
-                )
-            )
-
-    # 4. host / 项目名：读 .env/进程环境原始值，避免只读降级把写错的 host 掩盖掉
+    # 4. 模板、host 与未知变量（host 读原始值，避免只读降级把写错的 BIND_ADDR 掩盖掉）
+    issues += _template_issues(spec, defaults)
     bind_addr, infra_host, rmq_host = host_settings(dotenv, dict(os.environ), defaults)
     override = "COMPOSE_PROJECT_NAME" in dotenv or "COMPOSE_PROJECT_NAME" in os.environ
     issues += check_hosts(bind_addr, infra_host, rmq_host, override)
-    unknown_keys = unknown_dotenv_keys(set(dotenv), defaults, set(spec.secrets))
+    known_vars = (
+        set(defaults) | _referenced_vars(raw) | set(spec.secret_names) | {"COMPOSE_PROJECT_NAME"}
+    )
+    unknown_keys = unknown_dotenv_keys(set(dotenv), known_vars)
     if unknown_keys:
         issues.append(
             Issue(
@@ -732,11 +896,10 @@ def run_checks(
             )
         )
 
-    scope = targets if strict and targets else sorted(cfg)
+    # 5. 运行中容器状态是互斥/内存/反向依赖的事实源；读取失败 fail-closed 短路
     try:
         running_map = docker.project_containers()
     except DevError as exc:
-        # 容器状态是互斥/内存/反向依赖保护的事实源；读取失败必须短路，不能当成“0 个运行容器”放行
         issues.append(
             Issue(
                 "FAIL",
@@ -748,116 +911,28 @@ def run_checks(
     active_names = {
         s for s, info in running_map.items() if info["state"] in ACTIVE_STATES and s in cfg
     }
+    scope = targets if strict and targets else sorted(cfg)
 
-    # 5. 密钥（优先取服务 environment 中已插值的结构化值；仅当某密钥未被纯引用映射时才回退原始值）
-    secret_values = service_secret_values(cfg, raw, set(spec.secret_names))
-    for name in spec.secret_names:
-        if not secret_values.get(name):
-            secret_values[name] = os.environ.get(name) or dotenv.get(name) or ""
-    secret_names = required_secrets_for(raw, scope, spec) if strict else list(spec.secret_names)
-    issues += check_secrets(secret_values, spec.secrets, secret_names)
+    # 6. 密钥、互斥槽位、镜像与匿名卷
+    secret_issues, secret_values = _secret_stage(spec, cfg, raw, scope, dotenv, strict)
+    issues += secret_issues
+    issues += _slot_stage(spec, cfg, active_names, targets, strict)
+    issues += _image_volume_stage(cfg, scope)
 
-    # 6. 互斥槽位（先校验槽位成员引用有效，再查成员冲突）
-    issues += check_slot_members(spec.slots, set(cfg))
-    active = (active_names | set(targets or [])) if strict else active_names
-    issues += check_slots(spec.slots, active, strict=strict)
-
-    # 7. 镜像与匿名卷（批量 inspect 一次拿到全部镜像 VOLUME，避免逐服务起子进程）
-    vol_scope = [s for s in scope if s in cfg]
-    imgs = {s: str(cfg[s].get("image", "")) for s in vol_scope}
-    issues += check_images(imgs)
-    issues += check_anonymous_volumes(
-        {s: cfg[s] for s in vol_scope}, docker.image_volumes_batch(list(imgs.values()))
-    )
-
-    # 8. 端口与内存（--force 只跳过这两项）
+    # 7. 端口与内存（--force 只跳过这两项）
     if not force:
-        # doctor 只检查活跃容器的端口冲突（未启动的可选 profile 服务端口被本机其它进程占用属正常）
         check_svcs = scope if strict else sorted(active_names)
-        hints = port_var_hints(raw, check_svcs)
-        bindings: list[PortBinding] = []
-        for s in check_svcs:
-            for p in cfg[s].get("ports") or []:
-                if p.get("protocol", "tcp") != "tcp":
-                    continue
-                pub = str(p.get("published") or "")
-                target = p.get("target")
-                target_port = (
-                    target
-                    if isinstance(target, int)
-                    else (int(target) if str(target).isdigit() else 0)
-                )
-                bip = str(p.get("host_ip") or bind_addr or "0.0.0.0")
-                if pub.isdigit() and int(pub) > 0 and target_port > 0:
-                    bindings.append(PortBinding(s, int(pub), bip, hints.get((s, target_port), "")))
-
-        try:
-            published = docker.published_ports()
-        except DevError as exc:
-            issues.append(
-                Issue(
-                    "FAIL",
-                    f"无法读取 Docker 端口映射，端口冲突检查已中止：{exc}",
-                    "确认 Docker daemon 正常后重试；状态未知时不放行端口冲突检查",
-                )
-            )
-        else:
-            project = docker.project_name()
-            docker_owners = external_docker_owners(published, project)
-            owned = project_owned_ports(published, running_map, project)
-            listeners = docker.port_listeners()
-            connectable: set[tuple[int, str]] = set()
-            for b in bindings:
-                if any(op == b.port and bind_ips_overlap(oip, b.bind_ip) for op, oip, _ in owned):
-                    continue
-                host = b.bind_ip.strip("[]")
-                probe_host = "127.0.0.1" if host in ("", "*", "0.0.0.0", "::") else host
-                if docker.port_connectable(b.port, probe_host):
-                    connectable.add((b.port, b.bind_ip))
-            busy = external_busy_ports(bindings, listeners, docker_owners, owned, connectable)
-            # 把本次目标服务的空闲候选端口也计入 unavailable，防止给 A 的建议端口撞上 B 的目标端口
-            all_taken = (
-                set(listeners or {}) | {p.port for p in published} | {b.port for b in bindings}
-            )
-            issues += check_ports(bindings, busy, owned, taken=all_taken)
-
+        issues += _port_stage(cfg, raw, check_svcs, running_map)
         budget_svcs = (active_names | set(scope)) if strict else active_names
         svc_mem = {s: int(cfg[s].get("mem_limit") or 0) for s in budget_svcs}
         issues += check_memory(svc_mem, mem_total)
 
-    # 9. Nacos 端口偏移提示（不注入派生环境变量，避免污染 compose config-hash）
-    nacos_check = (not strict) or ("nacos" in (targets or []))
-    if nacos_check:
-        nacos_issue = nacos_port_offset_issue(cfg.get("nacos"))
-        if nacos_issue:
-            issues.append(nacos_issue)
-
-    # 10. doctor 附加：MySQL 实际凭据一致性、RocketMQ 广播地址可解析性
+    # 8. Nacos 偏移与 doctor 附加检查
+    nacos_issue = nacos_port_offset_issue(cfg.get("nacos"))
+    if nacos_issue and ((not strict) or ("nacos" in (targets or []))):
+        issues.append(nacos_issue)
     if not strict:
-        mysql_pw = secret_values.get("MYSQL_ROOT_PASSWORD", "")
-        if "mysql" in active_names and mysql_pw:
-            cname = running_map["mysql"]["name"]
-            ok = docker.mysql_auth_ok(cname, mysql_pw)
-            if ok is False:
-                issues.append(
-                    Issue(
-                        "WARN",
-                        "运行中的 MySQL 实际 root 密码与 .env 中 MYSQL_ROOT_PASSWORD 不一致",
-                        "若不需要保留本地数据：./dev down 后删除 mysql-data 卷（docker volume rm dev-infra_mysql-data），"
-                        "再用 ./dev init --force --rotate 生成新密码并 ./dev up mysql",
-                    )
-                )
-        # 仅显式配置了 ROCKETMQ_HOST 或 broker 正在运行才检查解析（默认 host.docker.internal 宿主不必可解析）
-        rmq_explicit = bool(os.environ.get("ROCKETMQ_HOST") or dotenv.get("ROCKETMQ_HOST"))
-        if (rmq_explicit or "rocketmq-broker" in active_names) and rmq_host:
-            if not docker.host_resolvable(rmq_host):
-                issues.append(
-                    Issue(
-                        "WARN",
-                        f"宿主机无法解析 ROCKETMQ_HOST={rmq_host}",
-                        "在 /etc/hosts 添加解析记录，或将 ROCKETMQ_HOST 改为宿主机 LAN IP",
-                    )
-                )
+        issues += _doctor_extra_stage(secret_values, active_names, running_map, dotenv, rmq_host)
 
     return issues
 

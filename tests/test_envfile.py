@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from devinfra import envfile
-from devinfra.docker import UsageError
+from devinfra.docker import DevError, UsageError
 from devinfra.envfile import SecretSpec, load_spec, weak_secret_reason
 
 
@@ -106,7 +106,7 @@ class EnvFileTest(unittest.TestCase):
 
             # 不带 --force 拒绝覆盖
             with patch.object(envfile, "DOTENV_PATH", env_path):
-                with self.assertRaises(Exception):
+                with self.assertRaises(DevError):
                     envfile.init_env(load_spec(), force=False)
                 # --rotate 不带 --force 报 UsageError（退出码 2）
                 with self.assertRaises(UsageError):
@@ -157,6 +157,47 @@ class EnvFileTest(unittest.TestCase):
             self.assertIn(f"{name}=", text)
         self.assertIn("# MYSQL_PORT=3306", text)
         self.assertIn("# BIND_ADDR=127.0.0.1", text)
+
+
+class EnvFileCleanBehaviorTest(unittest.TestCase):
+    def test_compose_var_defaults_has_no_hardcoded_resurrection(self) -> None:
+        raw_cfg = {"services": {"svc": {"ports": ["${ONLY_IN_COMPOSE:-1234}:80"]}}}
+        with patch.object(envfile, "compose_config", return_value=raw_cfg):
+            got = envfile.compose_var_defaults()
+        self.assertEqual(got, {"ONLY_IN_COMPOSE": "1234"})
+
+    def test_write_atomic_does_not_clear_compose_cache_but_init_env_does(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / ".env.example"
+            with patch.object(envfile, "clear_config_cache") as m_clear:
+                envfile.write_atomic(target, "A=1\n", 0o644)
+                m_clear.assert_not_called()
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+
+            env_target = Path(td) / ".env"
+            with (
+                patch.object(envfile, "DOTENV_PATH", env_target),
+                patch.object(envfile, "clear_config_cache") as m_clear,
+            ):
+                envfile.init_env(load_spec())
+                m_clear.assert_called_once()
+
+    def test_write_atomic_fchmod_failure_closes_fd_and_removes_temp_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / ".env"
+            with (
+                patch("os.fchmod", side_effect=OSError("denied")),
+                self.assertRaises(DevError),
+            ):
+                envfile.write_atomic(target, "A=1\n", 0o600)
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_known_default_warning_does_not_echo_value(self) -> None:
+        s = SecretSpec(name="MYSQL_ROOT_PASSWORD", min_length=12)
+        reason = weak_secret_reason("security", s)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertNotIn("security", reason)
 
 
 if __name__ == "__main__":

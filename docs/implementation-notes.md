@@ -80,8 +80,13 @@
 
 ## `.env` 写入与密钥
 
-- 写 `.env` 一律走 `envfile.write_atomic`（同目录 `mkstemp` → `fchmod 0600` → 写完后 `os.replace`），写完清理
-  `docker._config_cache`；`.env.example` 权限为 `0644`。
+- 写 `.env` 一律走 `envfile.write_atomic`（同目录 `mkstemp` → `fchmod 0600` → 写完后 `os.replace`，fd 所有权与临时文件清理由
+  `write_atomic` 内部严格收口）；`write_atomic` 本身**不清理** `docker._config_cache`（写 `.env.example` 不影响插值缓存），
+  只有真正改写了 `.env` 的 `init_env` 在写完后显式调用 `clear_config_cache()`。`.env.example` 权限为 `0644`。
+- `compose_var_defaults()` 的默认值只来自 `--no-interpolate` 字符串里的 `${VAR:-default}`，**禁止在 Python 里再硬编码
+  `BIND_ADDR`/`INFRA_HOST`/`ROCKETMQ_HOST` 等 `setdefault` 兜底**——否则从 compose.yaml 删掉变量后它仍会被 Python“复活”进模板。
+  未知变量白名单 = `defaults ∪ _referenced_vars(raw) ∪ spec.secrets ∪ {COMPOSE_PROJECT_NAME}`（覆盖无默认值 `${VAR}` 的引用）。
+- 弱口令提示文案**不回显密钥原值**；`docker.redact` 只替换长度 ≥ 8 的密钥值，避免 1～3 位短弱口令把错误文本里的端口/行号全局替换打花。
 - **`.env` 文本解析全仓库只保留 `envfile.parse_dotenv_line` / `parse_dotenv` 一处实现**：必须处理 `KEY="val" # 注释`
   （先找闭合引号再确认其后只有空白或 `#` 注释），否则引号残留进值会让 `BIND_ADDR` 等校验误报；双引号内的
   `\"`、`\$`、`\\`、`\n`、`\t`、`\r` 转义要与 `docker compose config --environment` 语义一致（可用带转义的值

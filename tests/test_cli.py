@@ -158,6 +158,132 @@ class PureDockerHelpersTest(unittest.TestCase):
         self.assertEqual(docker.format_mem(256 * 1024**2), "256m")
 
 
+class CliCommandBehaviorTest(unittest.TestCase):
+    def test_init_example_rejects_force_or_rotate_combinations(self) -> None:
+        for extra in (["--rotate"], ["--force"]):
+            with (
+                self.subTest(extra=extra),
+                patch("devinfra.cli.write_example") as m_example,
+                patch("devinfra.cli.init_env") as m_init,
+                patch("sys.stderr", new=io.StringIO()),
+            ):
+                self.assertEqual(main(["init", "--example", *extra]), 2)
+                m_example.assert_not_called()
+                m_init.assert_not_called()
+
+    def test_down_target_stops_first_and_does_not_rm_when_stop_fails(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_pass(argv: list[str]) -> int:
+            calls.append(argv)
+            return 1
+
+        with (
+            patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
+            patch.object(docker, "project_containers", return_value={}),
+            patch.object(docker, "passthrough", side_effect=fake_pass),
+        ):
+            self.assertEqual(main(["down", "redis"]), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-2:], ["stop", "redis"])
+        self.assertNotIn("rm", calls[0])
+
+    def test_down_and_stop_force_skip_reverse_dependency_guard(self) -> None:
+        with (
+            patch.object(docker, "compose_config", return_value={"services": {"mongodb": {}}}),
+            patch.object(docker, "project_containers") as m_pc,
+            patch.object(docker, "passthrough", return_value=0) as m_pass,
+        ):
+            self.assertEqual(main(["down", "mongodb", "--force"]), 0)
+            self.assertEqual(main(["stop", "mongodb", "--force"]), 0)
+        m_pc.assert_not_called()
+        self.assertEqual(m_pass.call_count, 3)  # down 的 stop + rm，以及 stop 的 stop
+
+    def test_exec_non_tty_adds_T_and_returns_child_exit_code(self) -> None:
+        with (
+            patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
+            patch("sys.stdin") as m_stdin,
+            patch.object(docker, "passthrough", return_value=7) as m_pass,
+        ):
+            m_stdin.isatty.return_value = False
+            self.assertEqual(main(["exec", "redis", "--", "redis-cli", "ping"]), 7)
+        argv = m_pass.call_args.args[0]
+        self.assertIn("exec", argv)
+        self.assertLess(argv.index("-T"), argv.index("redis"))
+        self.assertEqual(argv[-2:], ["redis-cli", "ping"])
+
+    def test_exec_without_command_is_usage_error(self) -> None:
+        with (
+            patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
+            patch.object(docker, "passthrough") as m_pass,
+            patch("sys.stderr", new=io.StringIO()),
+        ):
+            self.assertEqual(main(["exec", "redis", "--"]), 2)
+        m_pass.assert_not_called()
+
+    def test_logs_tail_validation_and_arguments(self) -> None:
+        with (
+            patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
+            patch.object(docker, "passthrough", return_value=0) as m_pass,
+            patch("sys.stderr", new=io.StringIO()),
+        ):
+            self.assertEqual(main(["logs", "redis", "--tail=-5"]), 2)
+            m_pass.assert_not_called()
+            self.assertEqual(main(["logs", "redis", "-f", "--tail", "50"]), 0)
+        argv = m_pass.call_args.args[0]
+        self.assertIn("-f", argv)
+        self.assertEqual(argv[-3:], ["--tail", "50", "redis"])
+        self.assertIn("logs", argv)
+
+    def test_clean_confirmation_and_explicit_yes(self) -> None:
+        with (
+            patch("sys.stdin") as m_stdin,
+            patch("builtins.input", return_value="no"),
+            patch.object(docker, "passthrough") as m_pass,
+            patch("sys.stdout", new=io.StringIO()),
+        ):
+            m_stdin.isatty.return_value = True
+            self.assertEqual(main(["clean"]), 1)
+        m_pass.assert_not_called()
+
+        with (
+            patch.object(docker, "passthrough", return_value=0) as m_pass,
+            patch("sys.stderr", new=io.StringIO()),
+        ):
+            self.assertEqual(main(["clean", "--yes"]), 0)
+        argv = m_pass.call_args.args[0]
+        self.assertEqual(argv[-3:], ["down", "-v", "--remove-orphans"])
+
+    def test_up_dry_run_and_failed_preflight_do_not_passthrough(self) -> None:
+        from devinfra.envfile import Spec
+
+        spec = Spec(secrets={}, slots={})
+        with (
+            patch("devinfra.cli.load_spec", return_value=spec),
+            patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
+            patch("devinfra.cli.preflight.run_checks", return_value=[]) as m_checks,
+            patch.object(docker, "passthrough") as m_pass,
+            patch("sys.stdout", new=io.StringIO()) as out,
+        ):
+            self.assertEqual(main(["up", "redis", "--dry-run"]), 0)
+            m_pass.assert_not_called()
+            self.assertIn("--dry-run 未实际执行", out.getvalue())
+            self.assertTrue(m_checks.called)
+
+        with (
+            patch("devinfra.cli.load_spec", return_value=spec),
+            patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
+            patch(
+                "devinfra.cli.preflight.run_checks",
+                return_value=[preflight.Issue("FAIL", "port busy")],
+            ),
+            patch.object(docker, "passthrough") as m_pass,
+            patch("sys.stderr", new=io.StringIO()),
+        ):
+            self.assertEqual(main(["up", "redis"]), 1)
+            m_pass.assert_not_called()
+
+
 class ImageVolumesBatchTest(unittest.TestCase):
     def test_single_inspect_when_all_images_present(self) -> None:
         calls: list[list[str]] = []
