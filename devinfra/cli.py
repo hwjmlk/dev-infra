@@ -53,7 +53,7 @@ def _guard_running_deps(targets: list[str], cfg: dict[str, Any], force: bool, ve
     running = {
         s
         for s, info in docker.project_containers().items()
-        if info["state"] in preflight.ACTIVE_STATES
+        if info.state in preflight.ACTIVE_STATES
     }
     dependents = preflight.reverse_dependents(targets, cfg, running)
     if dependents:
@@ -71,7 +71,7 @@ def _do_up(
     cfg = _compose_services()
     svcs = preflight.expand_targets(targets, cfg)
     scope = preflight.dep_closure(svcs, cfg)
-    fails, _ = _print_issues(preflight.run_checks(spec, targets=scope, strict=True, force=force))
+    fails, _ = _print_issues(preflight.check_startup(spec, scope, force=force))
     if fails:
         print(f"❌ 预检未通过（{fails} 项阻断），未执行任何变更。", file=sys.stderr)
         return 1
@@ -177,7 +177,7 @@ def _cmd_restart(ns: argparse.Namespace) -> int:
         svcs = sorted(
             s
             for s, info in docker.project_containers().items()
-            if info["state"] in preflight.ACTIVE_STATES and s in cfg
+            if info.state in preflight.ACTIVE_STATES and s in cfg
         )
         if not svcs:
             print("当前没有运行中的服务可重启。")
@@ -234,7 +234,7 @@ def _cmd_exec(ns: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(ns: argparse.Namespace) -> int:
-    issues = preflight.run_checks(load_spec(), strict=False, force=False)
+    issues = preflight.check_doctor(load_spec())
     fails, warns = _print_issues(issues)
     if not issues:
         print("✅ 体检通过，未发现问题。")
@@ -312,14 +312,7 @@ def _add_targets(p: argparse.ArgumentParser, help_text: str) -> None:
     p.add_argument("targets", nargs="*", metavar="目标", help=help_text)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="./dev",
-        description="macOS 本机 Docker 中间件栈工具（compose.yaml 为唯一编排事实源）。",
-        epilog="提示：./dev help <子命令> 等价于 ./dev <子命令> --help。",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
+def _register_init_parser(sub: Any) -> None:
     p = sub.add_parser("init", help="生成 .env 强随机密钥，或更新 .env.example 模板")
     p.add_argument(
         "--force", action="store_true", help="保留已有密钥，补齐缺失项；配合 --rotate 重写全部密钥"
@@ -330,6 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--example", action="store_true", help="只重新生成 .env.example 模板")
     p.set_defaults(func=_cmd_init)
 
+
+def _register_lifecycle_parsers(sub: Any) -> None:
     p = sub.add_parser("up", help="预检并启动服务或分组（默认 core）")
     _add_targets(p, "服务名或分组名（如 mysql、kafka、mq、core）")
     p.add_argument(
@@ -367,6 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_targets(p, "服务名或分组名")
     p.set_defaults(func=_cmd_pull)
 
+
+def _register_inspect_parsers(sub: Any) -> None:
     p = sub.add_parser("ps", help="查看容器状态与端口映射（透传 docker compose ps）")
     p.add_argument("-a", "--all", action="store_true", help="包含已停止的容器")
     p.set_defaults(func=_cmd_ps)
@@ -388,6 +385,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("env", help="查看有效变量值（密钥自动脱敏）")
     p.set_defaults(func=_cmd_env)
 
+
+def _register_admin_parsers(sub: Any) -> None:
     p = sub.add_parser("clean", help="删除全部容器、网络与数据卷（保留 .env，需 --yes 或交互确认）")
     p.add_argument("--yes", action="store_true", help="跳过交互确认（脚本中使用）")
     p.set_defaults(func=_cmd_clean)
@@ -399,6 +398,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("args", nargs=argparse.REMAINDER, help="docker compose 参数（放在 -- 之后）")
     p.set_defaults(func=_cmd_compose)
 
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="./dev",
+        description="macOS 本机 Docker 中间件栈工具（compose.yaml 为唯一编排事实源）。",
+        epilog="提示：./dev help <子命令> 等价于 ./dev <子命令> --help。",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    _register_init_parser(sub)
+    _register_lifecycle_parsers(sub)
+    _register_inspect_parsers(sub)
+    _register_admin_parsers(sub)
     return parser
 
 

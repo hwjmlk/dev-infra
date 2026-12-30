@@ -29,9 +29,9 @@
 - **非 TTY 环境 `exec` 自动加 `-T`**：`sys.stdin.isatty()` 为 False 时给 `compose exec` 传 `-T`，否则 CI 报
   `the input device is not a TTY`。`exec` 退出码直接作为 `./dev` 退出码返回。
 - **验证 MySQL 密码绝不用 `mysqladmin ping`**：错误密码它同样返回退出码 0（`Access denied` 也算“服务活着”）。
-  `docker.mysql_auth_ok` 用 `docker exec -i -e MYSQL_PWD <容器> mysql ... -e "SELECT 1"`，密码只经环境变量
-  传递（`-e MYSQL_PWD` 只写变量名，明文不进 argv 与宿主机 `ps`）。`ERROR 1045`/`Access denied` 判 `False`，
-  容器未运行/不可达判 `None`（不误报密码不一致）。
+  `docker.mysql_auth_status` 用 `docker exec -i -e MYSQL_PWD <容器> mysql ... -e "SELECT 1"`，密码只经环境变量
+  传递（`-e MYSQL_PWD` 只写变量名，明文不进 argv 与宿主机 `ps`）。返回三态枚举 `MysqlAuthStatus`：
+  成功 `OK`、`ERROR 1045`/`Access denied` 判 `WRONG_PASSWORD`、容器未运行/不可达判 `UNREACHABLE`（不误报密码不一致）。
 
 ## compose.yaml / compose config 数据细节
 
@@ -39,7 +39,7 @@
   用正则 `(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*):-\d+\}:(\d+)` 直接匹配 `端口变量` 与 `容器端口` 段；`(?<!\$)` 负向后行用于
   跳过 `$${VAR}` 这种 Compose 转义字面量（同理 `_VAR_REF_RE` 与 `envfile._DEFAULT_REF_RE` 也要加）。
 - **预检硬前置失败必须短路，不带着空数据继续跑下游规则**：Compose 插件不可用、版本低于 2.24.0、daemon 不可达、
-  `compose config` / `config --environment` 解析失败时，`run_checks` 直接返回该根因 FAIL。否则 `defaults={}` / `values={}`
+  `compose config` 解析失败时，`_load_check_snapshot` 直接返回该根因 FAIL（`check_startup` / `check_doctor` 共用）。否则 `defaults={}` / `values={}`
   会让下游连锁报出“.env 存在未识别变量”“密钥缺失”等假问题，掩盖真正原因。缺 Compose 时提示文案走 `docker.compose_missing_hint()`。
 - **密钥脱敏集中在 CLI 输出边界**：`cli._print_issues` 与 `main` 的 `DevError`/`UsageError` 处理统一用 `_known_secret_values()`
   收集 `.env` 与进程环境的密钥并调 `docker.redact`，这样任何分支的报错文案都不会漏脱敏；注意 `passthrough()` 是原样流式输出，不走这条边界。
@@ -51,14 +51,14 @@
   `docker.image_volumes_batch`（一次 `docker image inspect` 拿全部镜像，任一未拉取时回退逐个），避免逐服务起子进程。
 - **识别本项目占用端口走结构化 inspect，不回读展示文案**：`docker.published_ports()` 用 `docker container inspect`
   读取 `NetworkSettings.Ports` 与 compose 项目标签，返回 `PublishedPort(port, bind_ip, name, project)`，由
-  `external_docker_owners` / `project_owned_ports` 两个纯函数分别生成外部占用描述 `(port, bind_ip, desc)` 和
-  本项目端口归属 `(port, bind_ip, 服务名)`。项目标签与 `project_name()` 必须完全相等，否则前缀相同的冒烟项目
+  `external_docker_owners` / `project_owned_ports` 两个纯函数分别生成外部占用描述和本项目端口归属，统一为
+  `PortUsage(port, bind_ip, description)`（NamedTuple，兼容三元组解包）。项目标签与 `project_name()` 必须完全相等，否则前缀相同的冒烟项目
   会被误判为本项目而跳过外部端口冲突；绑定 IP 也要参与 `bind_ips_overlap` 判断，通配地址与具体 IP 重叠、不同具体 IP 不重叠。
 - **预检密钥取值走服务 environment 结构化 JSON，不拆 `config --environment` 文本行**：`config --environment` 对多行值输出
   未加引号的物理换行，按行 `partition("=")` 会截断值或伪造新键。`service_secret_values` 用 `--no-interpolate` 原始串定位
   “源密钥变量名 -> 服务 environment 键”的纯引用关系，再从 `compose config` JSON 的 `environment` 取值并做可逆的 `$$` -> `$`
   还原（支持 `MONGO_INITDB_ROOT_PASSWORD` 这类与源变量名不同的容器键，以及换行/美元符号密码），供密钥强度检查与
-  `mysql_auth_ok` 共用；仅当密钥未被纯引用映射时才回退 `.env`/进程环境原值。`docker.compose_env()` 只留给 `./dev env`
+  `mysql_auth_status` 共用；仅当密钥未被纯引用映射时才回退 `.env`/进程环境原值。`docker.compose_env()` 只留给 `./dev env`
   展示（密钥只显示 `********`，非密钥多行值转义换行）。`./dev env` 用到的 `config --environment` 自 Compose 2.24.0 提供，故最低版本卡 2.24.0。
 - **不要给子进程注入派生端口环境变量**：以前把 `NACOS_GRPC_PORT = NACOS_PORT + 1000` 注入 `docker compose`
   子进程 env，一旦 `config` 与 `up` 某处注入不一致，Compose 算出的 `config-hash` 就会假漂移。现在派生逻辑已删，
@@ -68,15 +68,16 @@
   还会拒绝用户参数里的 `-p`/`--project-name`、`-f`/`--file`、`--project-directory`（含 `-pfoo` 与 `--opt=val` 形式）——因为 Compose
   全局参数后者覆盖前者，若不拦截，后置 `-p` 就能让 `./dev compose` 跨到别的项目执行 `down -v`。
   Compose 中 `-p` 优先级高于环境变量与 `.env` 里的 `COMPOSE_PROJECT_NAME`，因此 `check_hosts` 对该变量只给 WARN 提醒删除。
+  `project_name()` 只认 `compose.yaml` 顶层 `name:`，读不到文件或缺 `name:` 直接抛 `DevError`，绝不静默回落猜测项目名。
 - **运行中容器与端口状态查询失败必须 fail-closed**：`docker.project_containers()` / `published_ports()` 遇到 `docker ps`
   非零退出码直接抛 `DevError`，绝不返回空列表冒充“没有运行中的容器”。`_guard_running_deps` 因此中止 `stop`/`rm`；
-  `run_checks` 捕获容器状态读取失败时输出单条根因 FAIL 并短路后续依赖活跃状态的检查，端口映射读取失败只跳过端口检查、保留内存检查。
+  `check_startup` / `check_doctor` 捕获容器状态读取失败时输出单条根因 FAIL 并短路后续依赖活跃状态的检查，端口映射读取失败只跳过端口检查、保留内存检查。
 - **“活跃容器”统一用 `preflight.ACTIVE_STATES`（`running`/`restarting`/`paused`）**：只认 `state == "running"` 会漏掉
   正在重启或已暂停但仍占端口/内存的容器，导致槽位冲突、反向依赖保护和 doctor 端口检查误判放行。`_cmd_restart` 不带目标
   时也用它筛出要重启的服务（原生 `docker compose restart` 不带参数会把已停掉的 core 服务重新拉起）。
 - 端口冲突判断除查 `published_ports` 外，还结合 `lsof -Fpcn` 的绑定 IP（`external_busy_ports` 对 Docker 映射和 `lsof` 监听统一按
   `bind_ips_overlap` 过滤），并对目标绑定地址做 TCP 连接探测（`port_connectable(port, host)`）兜底 lsof 因权限漏报进程的情况；
-  候选连接探测集合在 `run_checks` 算好作为纯参数传入，同时 `taken` 排除集包含所有目标服务的期望端口，避免建议端口撞同批兄弟服务。
+  候选连接探测集合在 `_port_stage` 算好作为纯参数传入，同时 `taken` 排除集包含所有目标服务的期望端口，避免建议端口撞同批兄弟服务。
 
 ## `.env` 写入与密钥
 

@@ -8,6 +8,7 @@ import re
 import socket
 import subprocess
 from collections.abc import Iterable
+from enum import Enum
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -100,13 +101,15 @@ def compose_base() -> list[str]:
 
 
 def project_name() -> str:
+    """compose.yaml 顶层 name 是项目隔离的唯一边界；读取失败必须报错，绝不猜测回落。"""
     try:
-        m = PROJECT_NAME_RE.search(COMPOSE_FILE.read_text(encoding="utf-8"))
-        if m:
-            return m.group(1)
-    except OSError:
-        pass
-    return "dev-infra"
+        content = COMPOSE_FILE.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DevError(f"无法读取 {COMPOSE_FILE.name} 以确定项目名：{exc}") from None
+    match = PROJECT_NAME_RE.search(content)
+    if not match:
+        raise DevError(f"{COMPOSE_FILE.name} 缺少合法的顶层 name: 声明，无法锁定项目名")
+    return match.group(1)
 
 
 def clear_config_cache() -> None:
@@ -262,8 +265,13 @@ def published_from_inspect(items: Any) -> list[PublishedPort]:
     return out
 
 
-def project_containers() -> dict[str, dict[str, str]]:
-    """本项目已创建容器：service -> {state, name}。"""
+class ContainerInfo(NamedTuple):
+    state: str
+    name: str
+
+
+def project_containers() -> dict[str, ContainerInfo]:
+    """本项目已创建容器：service -> ContainerInfo(state, name)。"""
     proc = run(
         [
             "docker",
@@ -276,19 +284,25 @@ def project_containers() -> dict[str, dict[str, str]]:
         ],
         timeout=15,
     )
-    out: dict[str, dict[str, str]] = {}
+    out: dict[str, ContainerInfo] = {}
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()
         raise DevError(f"docker ps 读取项目容器状态失败：{detail}")
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) == 3 and parts[0]:
-            out[parts[0]] = {"state": parts[1], "name": parts[2]}
+            out[parts[0]] = ContainerInfo(state=parts[1], name=parts[2])
     return out
 
 
-def port_listeners() -> dict[int, list[tuple[str, str, str]]] | None:
-    """lsof 探测宿主机 TCP LISTEN：port -> [(绑定 IP, 命令名, pid), ...]；lsof 不可用返回 None。"""
+class PortListener(NamedTuple):
+    bind_ip: str
+    command: str
+    pid: str
+
+
+def port_listeners() -> dict[int, list[PortListener]] | None:
+    """lsof 探测宿主机 TCP LISTEN：port -> [PortListener, ...]；lsof 不可用返回 None。"""
     try:
         proc = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], timeout=10)
     except DevError:
@@ -298,26 +312,26 @@ def port_listeners() -> dict[int, list[tuple[str, str, str]]] | None:
     return parse_lsof_listeners(proc.stdout)
 
 
-def parse_lsof_listeners(output: str) -> dict[int, list[tuple[str, str, str]]]:
-    """纯函数：解析 `lsof -Fpcn` 字段输出为 端口 -> [(绑定 IP, 命令名, pid)]（去重保序）。"""
-    listeners: dict[int, list[tuple[str, str, str]]] = {}
-    pid = cmd = ""
+def parse_lsof_listeners(output: str) -> dict[int, list[PortListener]]:
+    """纯函数：解析 `lsof -Fpcn` 字段输出为 端口 -> [PortListener]（去重保序）。"""
+    listeners: dict[int, list[PortListener]] = {}
+    pid = command = ""
     for line in output.splitlines():
         if line.startswith("p"):
             pid = line[1:]
         elif line.startswith("c"):
-            cmd = line[1:]
-        elif line.startswith("n") and cmd:
+            command = line[1:]
+        elif line.startswith("n") and command:
             addr = line[1:].strip()
             if addr.startswith("[") and "]:" in addr:
-                bind_ip, _, port_s = addr[1:].partition("]:")
+                bind_ip, _, port_text = addr[1:].partition("]:")
             else:
-                bind_ip, sep, port_s = addr.rpartition(":")
+                bind_ip, sep, port_text = addr.rpartition(":")
                 if not sep:
                     continue
-            if port_s.isdigit():
-                entry = (bind_ip, cmd, pid)
-                items = listeners.setdefault(int(port_s), [])
+            if port_text.isdigit():
+                entry = PortListener(bind_ip, command, pid)
+                items = listeners.setdefault(int(port_text), [])
                 if entry not in items:
                     items.append(entry)
     return listeners
@@ -376,8 +390,14 @@ def image_volumes_batch(refs: list[str]) -> dict[str, list[str]]:
     return {ref: image_volumes(ref) for ref in uniq}
 
 
-def mysql_auth_ok(container_name: str, password: str) -> bool | None:
-    """真实执行 SELECT 1 验证密码；True=正确，False=认证拒绝，None=不可达/未知。
+class MysqlAuthStatus(Enum):
+    OK = "ok"
+    WRONG_PASSWORD = "wrong_password"
+    UNREACHABLE = "unreachable"
+
+
+def mysql_auth_status(container_name: str, password: str) -> MysqlAuthStatus:
+    """真实执行 SELECT 1 验证密码，返回 OK / WRONG_PASSWORD / UNREACHABLE 三态。
 
     绝不可用 mysqladmin ping 验密：错误密码它也返回退出码 0。
     密码只经 MYSQL_PWD 环境传递，不进 argv。
@@ -401,13 +421,13 @@ def mysql_auth_ok(container_name: str, password: str) -> bool | None:
     try:
         proc = run(argv, timeout=8, extra_env={"MYSQL_PWD": password})
     except DevError:
-        return None
+        return MysqlAuthStatus.UNREACHABLE
     if proc.returncode == 0:
-        return True
-    err = proc.stderr.lower()
-    if "error 1045" in err or "access denied" in err:
-        return False
-    return None
+        return MysqlAuthStatus.OK
+    stderr = proc.stderr.lower()
+    if "error 1045" in stderr or "access denied" in stderr:
+        return MysqlAuthStatus.WRONG_PASSWORD
+    return MysqlAuthStatus.UNREACHABLE
 
 
 def redact(text: str, secrets: Iterable[str]) -> str:

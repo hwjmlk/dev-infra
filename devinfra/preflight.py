@@ -11,10 +11,10 @@ import re
 import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from . import docker
-from .docker import DOTENV_PATH, EXAMPLE_PATH, DevError
+from .docker import DOTENV_PATH, EXAMPLE_PATH, DevError, MysqlAuthStatus
 from .envfile import (
     SecretSpec,
     SlotSpec,
@@ -45,9 +45,15 @@ class PortBinding(NamedTuple):
     var: str = ""
 
 
+class PortUsage(NamedTuple):
+    port: int
+    bind_ip: str
+    description: str
+
+
 @dataclass(frozen=True)
 class Issue:
-    level: str  # "FAIL" | "WARN"
+    level: Literal["FAIL", "WARN"]
     message: str
     fix: str = ""
 
@@ -299,7 +305,12 @@ def check_slot_members(slots: dict[str, SlotSpec], known_services: set[str]) -> 
     ]
 
 
-def check_slots(slots: dict[str, SlotSpec], active: set[str], *, strict: bool) -> list[Issue]:
+def check_slots(
+    slots: dict[str, SlotSpec],
+    active: set[str],
+    *,
+    level: Literal["FAIL", "WARN"] = "FAIL",
+) -> list[Issue]:
     out: list[Issue] = []
     for slot in slots.values():
         hits = [m for m in slot.members if m in active]
@@ -307,7 +318,7 @@ def check_slots(slots: dict[str, SlotSpec], active: set[str], *, strict: bool) -
             label = f"（{slot.label}）" if slot.label else ""
             out.append(
                 Issue(
-                    "FAIL" if strict else "WARN",
+                    level,
                     f"互斥槽位 {slot.name}{label} 冲突：{', '.join(hits)} 不能同时启用/运行",
                     f"只选一个，多余的先 ./dev stop / down（冲突：{', '.join(hits)}）",
                 )
@@ -332,71 +343,105 @@ def bind_ips_overlap(a: str, b: str) -> bool:
     return left == right
 
 
-def _overlapping_descs(
-    port: int, bind_ip: str, entries: Iterable[tuple[int, str, str]]
-) -> list[str]:
+def _overlapping_descs(port: int, bind_ip: str, entries: Iterable[PortUsage]) -> list[str]:
     """entries 中与 (port, bind_ip) 同端口且绑定地址重叠的描述列表。"""
-    return [desc for p, ip, desc in entries if p == port and bind_ips_overlap(ip, bind_ip)]
+    return [
+        desc
+        for entry_port, entry_ip, desc in entries
+        if entry_port == port and bind_ips_overlap(entry_ip, bind_ip)
+    ]
 
 
 def check_ports(
     bindings: list[PortBinding],
-    busy: list[tuple[int, str, str]],
-    owned: list[tuple[int, str, str]],
+    busy: list[PortUsage],
+    owned: list[PortUsage],
     taken: set[int] | None = None,
 ) -> list[Issue]:
-    """检查端口冲突。busy / owned 元素均为 (宿主端口, 绑定 IP, 描述或服务名)。"""
-    out: list[Issue] = []
-    pair_seen: set[tuple[int, str, str]] = set()
-    for i, a in enumerate(bindings):
-        for b in bindings[i + 1 :]:
-            if a.service == b.service or a.port != b.port:
-                continue
-            if not bind_ips_overlap(a.bind_ip, b.bind_ip):
-                continue
-            first, second = sorted((a.service, b.service))
-            pair = (a.port, first, second)
-            if pair in pair_seen:
-                continue
-            pair_seen.add(pair)
-            out.append(
-                Issue(
-                    "FAIL",
-                    f"宿主机端口 {pair[0]} 被多个目标服务同时映射：{', '.join(pair[1:])}",
-                    "在 .env 中为它们设置不同的 *_PORT 变量",
-                )
-            )
-    reported: set[tuple[str, int, str]] = set()
-    default_taken = {b.port for b in bindings} | {p for p, _, _ in busy} | {p for p, _, _ in owned}
-    unavailable = taken if taken is not None else default_taken
-    for b in bindings:
-        if (b.service, b.port, b.bind_ip) in reported:
-            continue
-        reported.add((b.service, b.port, b.bind_ip))
-        owners = sorted(set(_overlapping_descs(b.port, b.bind_ip, owned)))
-        if owners:
-            others = [name for name in owners if name != b.service]
-            if others:
-                out.append(
+    """检查端口冲突。busy / owned 元素均为 PortUsage(宿主端口, 绑定 IP, 描述或服务名)。"""
+    unavailable = taken if taken is not None else _default_unavailable(bindings, busy, owned)
+    return _check_service_port_conflicts(bindings) + _check_external_port_conflicts(
+        bindings, busy, owned, unavailable
+    )
+
+
+def _default_unavailable(
+    bindings: list[PortBinding], busy: list[PortUsage], owned: list[PortUsage]
+) -> set[int]:
+    return (
+        {binding.port for binding in bindings}
+        | {port for port, _, _ in busy}
+        | {port for port, _, _ in owned}
+    )
+
+
+def _check_service_port_conflicts(bindings: list[PortBinding]) -> list[Issue]:
+    by_port: dict[int, list[PortBinding]] = {}
+    for binding in bindings:
+        by_port.setdefault(binding.port, []).append(binding)
+
+    issues: list[Issue] = []
+    reported_pairs: set[tuple[str, str]] = set()
+    for port, candidates in by_port.items():
+        for i, left in enumerate(candidates):
+            for right in candidates[i + 1 :]:
+                first, second = sorted((left.service, right.service))
+                pair = (first, second)
+                if left.service == right.service or pair in reported_pairs:
+                    continue
+                if not bind_ips_overlap(left.bind_ip, right.bind_ip):
+                    continue
+                reported_pairs.add(pair)
+                issues.append(
                     Issue(
                         "FAIL",
-                        f"宿主机端口 {b.port}（{b.service}）已被本项目运行中的服务 {', '.join(others)} 占用",
-                        f"在 .env 中修改 {b.var or '对应端口变量'} 后重试",
+                        f"宿主机端口 {port} 被多个目标服务同时映射：{', '.join(pair)}",
+                        "在 .env 中为它们设置不同的 *_PORT 变量",
+                    )
+                )
+    return issues
+
+
+def _check_external_port_conflicts(
+    bindings: list[PortBinding],
+    busy: list[PortUsage],
+    owned: list[PortUsage],
+    unavailable: set[int],
+) -> list[Issue]:
+    issues: list[Issue] = []
+    reported: set[tuple[str, int, str]] = set()
+    for binding in bindings:
+        key = (binding.service, binding.port, binding.bind_ip)
+        if key in reported:
+            continue
+        reported.add(key)
+        owners = sorted(set(_overlapping_descs(binding.port, binding.bind_ip, owned)))
+        if owners:
+            others = [name for name in owners if name != binding.service]
+            if others:
+                issues.append(
+                    Issue(
+                        "FAIL",
+                        f"宿主机端口 {binding.port}（{binding.service}）已被本项目运行中的服务 "
+                        f"{', '.join(others)} 占用",
+                        f"在 .env 中修改 {binding.var or '对应端口变量'} 后重试",
                     )
                 )
             continue
-        descs = _overlapping_descs(b.port, b.bind_ip, busy)
+        descs = _overlapping_descs(binding.port, binding.bind_ip, busy)
         if not descs:
             continue
-        cand = suggest_port(b.port, unavailable)
-        if b.var and cand:
-            fix = f"在 .env 中设置 {b.var}={cand}"
-        elif b.var:
-            fix = f"更换 {b.var} 或停止占用进程"
+        candidate = suggest_port(binding.port, unavailable)
+        if binding.var and candidate:
+            fix = f"在 .env 中设置 {binding.var}={candidate}"
+        elif binding.var:
+            fix = f"更换 {binding.var} 或停止占用进程"
         else:
             fix = "该端口在 compose.yaml 中是固定映射，需停止占用进程或修改 compose.yaml"
-        out.append(Issue("FAIL", f"端口 {b.port}（服务 {b.service}）已被 {descs[0]} 占用", fix))
-    return out
+        issues.append(
+            Issue("FAIL", f"端口 {binding.port}（服务 {binding.service}）已被 {descs[0]} 占用", fix)
+        )
+    return issues
 
 
 def check_memory(svc_mem: dict[str, int], mem_total: int | None) -> list[Issue]:
@@ -497,65 +542,64 @@ def host_settings(
     return pick("BIND_ADDR"), pick("INFRA_HOST"), pick("ROCKETMQ_HOST")
 
 
-def external_docker_owners(
-    published: list[docker.PublishedPort], project: str
-) -> list[tuple[int, str, str]]:
-    """其它 Docker 项目/非 compose 容器占用的端口：(宿主端口, 绑定 IP, 描述)。"""
-    out: list[tuple[int, str, str]] = []
-    for p in published:
-        if p.project == project:
+def external_docker_owners(published: list[docker.PublishedPort], project: str) -> list[PortUsage]:
+    """其它 Docker 项目/非 compose 容器占用的端口：PortUsage(宿主端口, 绑定 IP, 描述)。"""
+    out: list[PortUsage] = []
+    for item in published:
+        if item.project == project:
             continue
-        desc = f"Docker 容器 {p.name}" + (f"（项目 {p.project}）" if p.project else "")
-        out.append((p.port, p.bind_ip, desc))
+        desc = f"Docker 容器 {item.name}" + (f"（项目 {item.project}）" if item.project else "")
+        out.append(PortUsage(item.port, item.bind_ip, desc))
     return out
 
 
 def project_owned_ports(
     published: list[docker.PublishedPort],
-    running_map: dict[str, dict[str, str]],
+    running_map: dict[str, docker.ContainerInfo],
     project: str,
-) -> list[tuple[int, str, str]]:
-    """本项目运行中容器占用的端口 -> (宿主端口, 绑定 IP, 服务名)。
+) -> list[PortUsage]:
+    """本项目运行中容器占用的端口 -> PortUsage(宿主端口, 绑定 IP, 服务名)。
 
     项目名必须完全相等（不能用子串包含），否则 dev-infra-smoke 等前缀相同的项目会被误判为本项目，
     导致真实的外部端口冲突被跳过。
     """
-    names = {info["name"]: svc for svc, info in running_map.items()}
-    owned: list[tuple[int, str, str]] = []
-    for p in published:
-        if p.project == project:
-            owned.append((p.port, p.bind_ip, names.get(p.name, "其他服务")))
+    names = {info.name: service for service, info in running_map.items()}
+    owned: list[PortUsage] = []
+    for item in published:
+        if item.project == project:
+            service = names.get(item.name, "其他服务")
+            owned.append(PortUsage(item.port, item.bind_ip, service))
     return owned
 
 
 def external_busy_ports(
     bindings: list[PortBinding],
-    listeners: dict[int, list[tuple[str, str, str]]] | None,
-    docker_owners: list[tuple[int, str, str]],
-    owned: list[tuple[int, str, str]],
+    listeners: dict[int, list[docker.PortListener]] | None,
+    docker_owners: list[PortUsage],
+    owned: list[PortUsage],
     connectable: set[tuple[int, str]],
-) -> list[tuple[int, str, str]]:
-    """纯函数：筛出与目标绑定重叠的外部端口占用 (port, bind_ip, 描述)，本项目自身端口除外。
+) -> list[PortUsage]:
+    """纯函数：筛出与目标绑定重叠的外部端口占用，本项目自身端口除外。
 
     docker_owners、owned、connectable 和 listeners 全部按绑定 IP 重叠过滤，不再用端口号无条件判忙。
     connectable 为 (port, bind_ip) 集合，由调用方对目标绑定地址做 TCP 探测预计算。
     """
     busy: dict[tuple[int, str], str] = {}
-    for b in sorted(set(bindings)):
-        if _overlapping_descs(b.port, b.bind_ip, owned):
+    for binding in sorted(set(bindings)):
+        if _overlapping_descs(binding.port, binding.bind_ip, owned):
             continue
-        owners = _overlapping_descs(b.port, b.bind_ip, docker_owners)
+        owners = _overlapping_descs(binding.port, binding.bind_ip, docker_owners)
         desc = owners[0] if owners else ""
         if not desc and listeners is not None:
-            for lip, cmd, pid in listeners.get(b.port, []):
-                if bind_ips_overlap(lip, b.bind_ip):
+            for lip, cmd, pid in listeners.get(binding.port, []):
+                if bind_ips_overlap(lip, binding.bind_ip):
                     desc = f"进程 {cmd}（pid {pid}）"
                     break
-        if not desc and (b.port, b.bind_ip) in connectable:
+        if not desc and (binding.port, binding.bind_ip) in connectable:
             desc = "本机监听进程（连接探测可达）"
         if desc:
-            busy.setdefault((b.port, b.bind_ip), desc)
-    return [(port, bip, desc) for (port, bip), desc in sorted(busy.items())]
+            busy.setdefault((binding.port, binding.bind_ip), desc)
+    return [PortUsage(port, bind_ip, desc) for (port, bind_ip), desc in sorted(busy.items())]
 
 
 def service_secret_values(
@@ -601,13 +645,13 @@ def nacos_port_offset_issue(nacos_cfg: dict[str, Any] | None) -> Issue | None:
             published[target] = int(pub)
     if 8848 not in published or 9848 not in published:
         return None
-    hp, gp = published[8848], published[9848]
-    if gp == hp + 1000:
+    http_port, grpc_port = published[8848], published[9848]
+    if grpc_port == http_port + 1000:
         return None
     return Issue(
         "WARN",
-        f"Nacos 端口 {hp} 与 gRPC 端口 {gp} 不满足 +1000 默认约定",
-        f"若未特意自定义，建议在 .env 设置 NACOS_GRPC_PORT={hp + 1000}",
+        f"Nacos 端口 {http_port} 与 gRPC 端口 {grpc_port} 不满足 +1000 默认约定",
+        f"若未特意自定义，建议在 .env 设置 NACOS_GRPC_PORT={http_port + 1000}",
     )
 
 
@@ -708,7 +752,7 @@ def _port_stage(
     cfg: dict[str, Any],
     raw: dict[str, Any],
     check_svcs: list[str],
-    running_map: dict[str, dict[str, str]],
+    running_map: dict[str, docker.ContainerInfo],
 ) -> list[Issue]:
     bindings = _port_bindings(cfg, raw, check_svcs)
     try:
@@ -726,13 +770,13 @@ def _port_stage(
     owned = project_owned_ports(published, running_map, project)
     listeners = docker.port_listeners()
     connectable: set[tuple[int, str]] = set()
-    for b in bindings:
-        if _overlapping_descs(b.port, b.bind_ip, owned):
+    for binding in bindings:
+        if _overlapping_descs(binding.port, binding.bind_ip, owned):
             continue
-        host = b.bind_ip.strip("[]")
+        host = binding.bind_ip.strip("[]")
         probe_host = "127.0.0.1" if host in _WILDCARD_HOSTS else host
-        if docker.port_connectable(b.port, probe_host):
-            connectable.add((b.port, b.bind_ip))
+        if docker.port_connectable(binding.port, probe_host):
+            connectable.add((binding.port, binding.bind_ip))
     busy = external_busy_ports(bindings, listeners, docker_owners, owned, connectable)
     # 把本次目标服务的候选端口也计入 unavailable，防止给 A 的建议端口撞上 B 的空闲目标端口
     all_taken = set(listeners or {}) | {p.port for p in published} | {b.port for b in bindings}
@@ -742,15 +786,15 @@ def _port_stage(
 def _doctor_extra_stage(
     secret_values: dict[str, str],
     active_names: set[str],
-    running_map: dict[str, dict[str, str]],
+    running_map: dict[str, docker.ContainerInfo],
     dotenv: dict[str, str],
     rmq_host: str,
 ) -> list[Issue]:
     out: list[Issue] = []
     mysql_pw = secret_values.get("MYSQL_ROOT_PASSWORD", "")
     if "mysql" in active_names and mysql_pw:
-        ok = docker.mysql_auth_ok(running_map["mysql"]["name"], mysql_pw)
-        if ok is False:
+        status = docker.mysql_auth_status(running_map["mysql"].name, mysql_pw)
+        if status is MysqlAuthStatus.WRONG_PASSWORD:
             out.append(
                 Issue(
                     "WARN",
@@ -776,59 +820,76 @@ def _doctor_extra_stage(
     return out
 
 
-def run_checks(
-    spec: Spec,
-    *,
-    targets: list[str] | None = None,
-    strict: bool = True,
-    force: bool = False,
-) -> list[Issue]:
-    """strict=True 为 up 预检（只查本次目标所需密钥/端口/内存）；strict=False 为 doctor 全量体检。"""
-    # 1. .env 文件权限与内容（本地检查；读取失败给单条根因，不带着空 dict 级联误报密钥缺失）
-    issues: list[Issue] = []
-    dotenv: dict[str, str] = {}
+@dataclass(frozen=True)
+class CheckSnapshot:
+    """一次预检/体检共享的只读配置与运行态快照，避免各阶段重复读取外部状态。"""
+
+    spec: Spec
+    dotenv: dict[str, str]
+    defaults: dict[str, str]
+    services: dict[str, Any]
+    raw_services: dict[str, Any]
+    running_map: dict[str, docker.ContainerInfo]
+    active_names: set[str]
+    mem_total: int
+    rmq_host: str
+
+
+def _read_dotenv_issues() -> tuple[dict[str, str] | None, list[Issue]]:
+    """读取 .env 权限与内容；文件缺失返回空 dict 允许继续，内容读取失败返回 None 表示短路。"""
     if not DOTENV_PATH.is_file():
-        issues.append(Issue("FAIL", "缺少 .env 文件", "运行 ./dev init 生成强随机密钥（0600）"))
-    else:
-        mode = stat.S_IMODE(DOTENV_PATH.stat().st_mode)
-        if mode & 0o077:
-            issues.append(
-                Issue("FAIL", f".env 权限过宽（{oct(mode)}），含明文密钥", "执行 chmod 600 .env")
-            )
-        try:
-            dotenv = dotenv_values()
-        except DevError as exc:
-            issues.append(Issue("FAIL", f".env 内容读取失败：{exc}", "确认 .env 为合法 UTF-8 文本"))
-            return issues
-
-    # 2. Compose 与 Docker daemon 硬前置：失败即短路返回根因，绝不带着空配置继续级联误报
-    prereq_issues, mem_total = _compose_hard_prerequisites()
-    issues += prereq_issues
-    if prereq_issues or mem_total is None:
-        return issues
-
-    # 3. compose 插值与原始配置快照（任一失败即短路）
+        return {}, [Issue("FAIL", "缺少 .env 文件", "运行 ./dev init 生成强随机密钥（0600）")]
+    mode = stat.S_IMODE(DOTENV_PATH.stat().st_mode)
+    permission_issues: list[Issue] = []
+    if mode & 0o077:
+        permission_issues.append(
+            Issue("FAIL", f".env 权限过宽（{oct(mode)}），含明文密钥", "执行 chmod 600 .env")
+        )
     try:
-        cfg = docker.compose_config()["services"]
-        raw = docker.compose_config(raw=True)["services"]
+        return dotenv_values(), permission_issues
+    except DevError as exc:
+        permission_issues.append(
+            Issue("FAIL", f".env 内容读取失败：{exc}", "确认 .env 为合法 UTF-8 文本")
+        )
+        return None, permission_issues
+
+
+def _compose_snapshot_issues() -> tuple[
+    dict[str, Any], dict[str, Any], dict[str, str], list[Issue]
+]:
+    try:
+        services = docker.compose_config()["services"]
+        raw_services = docker.compose_config(raw=True)["services"]
         defaults = compose_var_defaults()
     except DevError as exc:
-        issues.append(
-            Issue(
-                "FAIL",
-                f"Compose 配置解析失败：{exc}",
-                "根据上方报错修正 compose.yaml 或 .env（若是缺密钥变量，运行 ./dev init --force 补齐）",
-            )
+        return (
+            {},
+            {},
+            {},
+            [
+                Issue(
+                    "FAIL",
+                    f"Compose 配置解析失败：{exc}",
+                    "根据上方报错修正 compose.yaml 或 .env（若是缺密钥变量，运行 ./dev init --force 补齐）",
+                )
+            ],
         )
-        return issues
+    return services, raw_services, defaults, []
 
-    # 4. 模板、host 与未知变量（host 读原始值，避免只读降级把写错的 BIND_ADDR 掩盖掉）
-    issues += _template_issues(spec, defaults)
+
+def _host_and_unknown_var_issues(
+    spec: Spec, dotenv: dict[str, str], defaults: dict[str, str], raw_services: dict[str, Any]
+) -> list[Issue]:
+    # host 读原始值，避免只读降级把写错的 BIND_ADDR 掩盖掉
+    issues = _template_issues(spec, defaults)
     bind_addr, infra_host, rmq_host = host_settings(dotenv, dict(os.environ), defaults)
     override = "COMPOSE_PROJECT_NAME" in dotenv or "COMPOSE_PROJECT_NAME" in os.environ
     issues += check_hosts(bind_addr, infra_host, rmq_host, override)
     known_vars = (
-        set(defaults) | _referenced_vars(raw) | set(spec.secret_names) | {"COMPOSE_PROJECT_NAME"}
+        set(defaults)
+        | _referenced_vars(raw_services)
+        | set(spec.secret_names)
+        | {"COMPOSE_PROJECT_NAME"}
     )
     unknown_keys = sorted(set(dotenv) - known_vars)
     if unknown_keys:
@@ -839,8 +900,28 @@ def run_checks(
                 "确认拼写或删除无用变量；有效变量清单见 ./dev env",
             )
         )
+    return issues
 
-    # 5. 运行中容器状态是互斥/内存/反向依赖的事实源；读取失败 fail-closed 短路
+
+def _load_check_snapshot(spec: Spec) -> tuple[CheckSnapshot | None, list[Issue]]:
+    """顺序采集共享快照；任一根因失败即短路返回已收集的问题，不带着空数据级联误报。"""
+    dotenv, issues = _read_dotenv_issues()
+    if dotenv is None:
+        return None, issues
+
+    prereq_issues, mem_total = _compose_hard_prerequisites()
+    issues += prereq_issues
+    if prereq_issues or mem_total is None:
+        return None, issues
+
+    services, raw_services, defaults, compose_issues = _compose_snapshot_issues()
+    issues += compose_issues
+    if compose_issues:
+        return None, issues
+
+    issues += _host_and_unknown_var_issues(spec, dotenv, defaults, raw_services)
+    _, _, rmq_host = host_settings(dotenv, dict(os.environ), defaults)
+
     try:
         running_map = docker.project_containers()
     except DevError as exc:
@@ -851,40 +932,107 @@ def run_checks(
                 "确认 Docker daemon 正常后重试；状态未知时不降级放行",
             )
         )
-        return issues
+        return None, issues
     active_names = {
-        s for s, info in running_map.items() if info["state"] in ACTIVE_STATES and s in cfg
+        name
+        for name, info in running_map.items()
+        if info.state in ACTIVE_STATES and name in services
     }
-    scope = targets if strict and targets else sorted(cfg)
+    return (
+        CheckSnapshot(
+            spec=spec,
+            dotenv=dotenv,
+            defaults=defaults,
+            services=services,
+            raw_services=raw_services,
+            running_map=running_map,
+            active_names=active_names,
+            mem_total=mem_total,
+            rmq_host=rmq_host,
+        ),
+        issues,
+    )
 
-    # 6. 密钥、互斥槽位、镜像与匿名卷
-    secret_values = service_secret_values(cfg, raw, set(spec.secret_names))
-    for name in spec.secret_names:
-        if not secret_values.get(name):
-            secret_values[name] = os.environ.get(name) or dotenv.get(name) or ""
-    needed = required_secrets_for(raw, scope, spec) if strict else list(spec.secret_names)
+
+def _resolved_secret_values(snapshot: CheckSnapshot) -> dict[str, str]:
+    values = service_secret_values(
+        snapshot.services, snapshot.raw_services, set(snapshot.spec.secret_names)
+    )
+    for name in snapshot.spec.secret_names:
+        if not values.get(name):
+            values[name] = os.environ.get(name) or snapshot.dotenv.get(name) or ""
+    return values
+
+
+def _slot_and_volume_issues(
+    snapshot: CheckSnapshot,
+    scope: list[str],
+    slot_active: set[str],
+    conflict_level: Literal["FAIL", "WARN"],
+) -> list[Issue]:
+    slots = snapshot.spec.slots
+    return (
+        check_slot_members(slots, set(snapshot.services))
+        + check_slots(slots, slot_active, level=conflict_level)
+        + _image_volume_stage(snapshot.services, scope)
+    )
+
+
+def _port_and_memory_issues(
+    snapshot: CheckSnapshot, check_svcs: list[str], budget_svcs: set[str]
+) -> list[Issue]:
+    svc_mem = {name: int(snapshot.services[name].get("mem_limit") or 0) for name in budget_svcs}
+    return _port_stage(
+        snapshot.services, snapshot.raw_services, check_svcs, snapshot.running_map
+    ) + check_memory(svc_mem, snapshot.mem_total)
+
+
+def check_startup(spec: Spec, targets: list[str], *, force: bool = False) -> list[Issue]:
+    """up 预检：只查本次目标所需的密钥/端口/内存，互斥槽位冲突按 FAIL 阻断。"""
+    snapshot, issues = _load_check_snapshot(spec)
+    if snapshot is None:
+        return issues
+
+    scope = targets if targets else sorted(snapshot.services)
+    secret_values = _resolved_secret_values(snapshot)
+    needed = required_secrets_for(snapshot.raw_services, scope, spec)
     issues += check_secrets(secret_values, spec.secrets, needed)
-
-    slot_active = (active_names | set(targets or [])) if strict else active_names
-    issues += check_slot_members(spec.slots, set(cfg))
-    issues += check_slots(spec.slots, slot_active, strict=strict)
-    issues += _image_volume_stage(cfg, scope)
-
-    # 7. 端口与内存（--force 只跳过这两项）
+    issues += _slot_and_volume_issues(
+        snapshot, scope, snapshot.active_names | set(targets), conflict_level="FAIL"
+    )
+    # --force 只跳过端口与内存检查
     if not force:
-        check_svcs = scope if strict else sorted(active_names)
-        issues += _port_stage(cfg, raw, check_svcs, running_map)
-        budget_svcs = (active_names | set(scope)) if strict else active_names
-        svc_mem = {s: int(cfg[s].get("mem_limit") or 0) for s in budget_svcs}
-        issues += check_memory(svc_mem, mem_total)
-
-    # 8. Nacos 偏移与 doctor 附加检查
-    nacos_issue = nacos_port_offset_issue(cfg.get("nacos"))
-    if nacos_issue and ((not strict) or ("nacos" in (targets or []))):
+        issues += _port_and_memory_issues(snapshot, scope, snapshot.active_names | set(scope))
+    nacos_issue = nacos_port_offset_issue(snapshot.services.get("nacos"))
+    if nacos_issue and "nacos" in targets:
         issues.append(nacos_issue)
-    if not strict:
-        issues += _doctor_extra_stage(secret_values, active_names, running_map, dotenv, rmq_host)
+    return issues
 
+
+def check_doctor(spec: Spec) -> list[Issue]:
+    """doctor 全量体检：查全部密钥与活跃服务端口/内存，互斥冲突与运行态一致性只给 WARN。"""
+    snapshot, issues = _load_check_snapshot(spec)
+    if snapshot is None:
+        return issues
+
+    secret_values = _resolved_secret_values(snapshot)
+    issues += check_secrets(secret_values, spec.secrets, list(spec.secret_names))
+    issues += _slot_and_volume_issues(
+        snapshot, sorted(snapshot.services), snapshot.active_names, conflict_level="WARN"
+    )
+    issues += _port_and_memory_issues(
+        snapshot, sorted(snapshot.active_names), snapshot.active_names
+    )
+    nacos_issue = nacos_port_offset_issue(snapshot.services.get("nacos"))
+    if nacos_issue:
+        issues.append(nacos_issue)
+    issues += _doctor_extra_stage(
+        secret_values,
+        snapshot.active_names,
+        snapshot.running_map,
+        snapshot.dotenv,
+        snapshot.rmq_host,
+    )
     return issues
 
 

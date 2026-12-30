@@ -86,9 +86,9 @@ class CliBehaviorTest(unittest.TestCase):
 
     def test_restart_without_targets_only_restarts_running_services(self) -> None:
         containers = {
-            "redis": {"state": "running", "name": "dev-infra-redis-1"},
-            "mysql": {"state": "exited", "name": "dev-infra-mysql-1"},
-            "kafka": {"state": "paused", "name": "dev-infra-kafka-1"},
+            "redis": docker.ContainerInfo("running", "dev-infra-redis-1"),
+            "mysql": docker.ContainerInfo("exited", "dev-infra-mysql-1"),
+            "kafka": docker.ContainerInfo("paused", "dev-infra-kafka-1"),
         }
         captured: list[list[str]] = []
         with (
@@ -125,7 +125,7 @@ class CliBehaviorTest(unittest.TestCase):
             patch.object(
                 docker,
                 "project_containers",
-                return_value={"redis": {"state": "exited", "name": "dev-infra-redis-1"}},
+                return_value={"redis": docker.ContainerInfo("exited", "dev-infra-redis-1")},
             ),
             patch.object(docker, "passthrough") as m_pass,
             patch("sys.stdout", new=io.StringIO()),
@@ -257,7 +257,7 @@ class CliCommandBehaviorTest(unittest.TestCase):
         with (
             patch("devinfra.cli.load_spec", return_value=spec),
             patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
-            patch("devinfra.cli.preflight.run_checks", return_value=[]) as m_checks,
+            patch("devinfra.cli.preflight.check_startup", return_value=[]) as m_checks,
             patch.object(docker, "passthrough") as m_pass,
             patch("sys.stdout", new=io.StringIO()) as out,
         ):
@@ -270,7 +270,7 @@ class CliCommandBehaviorTest(unittest.TestCase):
             patch("devinfra.cli.load_spec", return_value=spec),
             patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
             patch(
-                "devinfra.cli.preflight.run_checks",
+                "devinfra.cli.preflight.check_startup",
                 return_value=[preflight.Issue("FAIL", "port busy")],
             ),
             patch.object(docker, "passthrough") as m_pass,

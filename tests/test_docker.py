@@ -22,6 +22,25 @@ class ProjectNameIsolationTest(unittest.TestCase):
             with patch.object(docker, "COMPOSE_FILE", compose_file):
                 self.assertEqual(docker.project_name(), "my-stack")
 
+    def test_project_name_fails_closed_when_file_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "missing.yaml"
+            with (
+                patch.object(docker, "COMPOSE_FILE", missing),
+                self.assertRaises(DevError),
+            ):
+                docker.project_name()
+
+    def test_project_name_fails_closed_without_top_level_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            compose_file = Path(td) / "compose.yaml"
+            compose_file.write_text("services: {}\n", encoding="utf-8")
+            with (
+                patch.object(docker, "COMPOSE_FILE", compose_file),
+                self.assertRaises(DevError),
+            ):
+                docker.project_name()
+
     def test_compose_base_pins_project_name_with_p(self) -> None:
         argv = docker.compose_base()
         self.assertEqual(argv[:4], ["docker", "compose", "-p", docker.project_name()])
@@ -149,22 +168,31 @@ class PassthroughAndParserTest(unittest.TestCase):
         self.assertEqual(got[9090], [("::1", "python", "123")])
         self.assertEqual(got[6379], [("*", "python", "123")])
 
-    def test_mysql_auth_ok_reuses_run_with_env_password(self) -> None:
-        pwd = "test-only-pwd-123456"
+    def test_mysql_auth_status_maps_exit_codes_and_stderr(self) -> None:
         cases = [
-            (0, "", True),
-            (1, "ERROR 1045 (28000): Access denied", False),
-            (2, "ERROR 2003: Can't connect", None),
+            (0, "", docker.MysqlAuthStatus.OK),
+            (1, "ERROR 1045 (28000): Access denied", docker.MysqlAuthStatus.WRONG_PASSWORD),
+            (2, "ERROR 2003: Can't connect", docker.MysqlAuthStatus.UNREACHABLE),
         ]
         for rc, stderr, expected in cases:
-            proc = subprocess.CompletedProcess([], rc, stdout="", stderr=stderr)
-            with patch.object(docker, "run", return_value=proc) as m_run:
-                self.assertIs(docker.mysql_auth_ok("mysql-1", pwd), expected)
-                argv, kw = m_run.call_args
-                self.assertNotIn(pwd, " ".join(argv[0]))
-                self.assertEqual(kw["extra_env"], {"MYSQL_PWD": pwd})
+            with self.subTest(rc=rc, stderr=stderr):
+                proc = subprocess.CompletedProcess([], rc, stdout="", stderr=stderr)
+                with patch.object(docker, "run", return_value=proc):
+                    self.assertIs(docker.mysql_auth_status("mysql-1", "any-pwd"), expected)
         with patch.object(docker, "run", side_effect=DevError("timeout")):
-            self.assertIsNone(docker.mysql_auth_ok("mysql-1", pwd))
+            self.assertIs(
+                docker.mysql_auth_status("mysql-1", "any-pwd"),
+                docker.MysqlAuthStatus.UNREACHABLE,
+            )
+
+    def test_mysql_auth_status_passes_password_only_via_env(self) -> None:
+        pwd = "test-only-pwd-123456"
+        proc = subprocess.CompletedProcess([], 0, stdout="1\n", stderr="")
+        with patch.object(docker, "run", return_value=proc) as m_run:
+            docker.mysql_auth_status("mysql-1", pwd)
+        argv, kw = m_run.call_args
+        self.assertNotIn(pwd, " ".join(argv[0]))
+        self.assertEqual(kw["extra_env"], {"MYSQL_PWD": pwd})
 
 
 if __name__ == "__main__":
