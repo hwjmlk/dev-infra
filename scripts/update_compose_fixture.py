@@ -3,14 +3,12 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""可复现地生成 tests/fixtures/compose_services.json（5 个服务的最小语义投影）。
+"""可复现地生成 tests/fixtures/compose_services.json（5 个服务的最小测试投影）。
 
-安全与确定性约束：
-- 绝不在仓库根目录运行 `docker compose config` 后导出 JSON（那会读取真实 `.env` 密钥）。
-- 把 compose.yaml 与 config/ 复制到临时目录，以 `--project-directory <临时目录>` 运行，
-  子进程环境只保留 Docker 连接必需变量与固定假密钥，不继承宿主进程的端口/项目名/密钥变量。
-- 只导出测试与预检关心的字段，并归一化端口/卷/绑定源路径（bind source 映射为 `<ROOT>/...`），
-  避免临时目录路径或 Compose 非关键序列化字段造成跨机器假差异。
+- 把 compose.yaml 与 config/ 复制到临时目录运行 `docker compose config`，绝不读取根目录真实 `.env`。
+- compose.yaml 的密钥引用均带 `${VAR:-}` 默认值，干净环境下无需注入任何密码；且投影不导出
+  `environment` 字段，从结构上保证 fixture 不含密钥。
+- 只导出测试与预检用到的字段并归一化 bind 路径为 `<ROOT>/...`，避免跨机器/Compose 版本假差异。
 
 用法：
   python3 scripts/update_compose_fixture.py          # 重写 fixture
@@ -21,105 +19,63 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_PATH = ROOT / "tests" / "fixtures" / "compose_services.json"
 FIXTURE_SERVICES = ("caddy", "kafka", "mongo-express", "mysql", "nginx")
-_PROJECT_ENV = "dev-infra-fixture-isolated"
 
-# 子进程环境白名单（不含任何密钥、端口、COMPOSE_* 或代理插值变量）
 _PASSTHROUGH_ENV_KEYS = (
     "PATH",
     "HOME",
-    "USER",
-    "LOGNAME",
     "TMPDIR",
     "DOCKER_HOST",
     "DOCKER_CONFIG",
     "DOCKER_CONTEXT",
-    "DOCKER_CERT_PATH",
-    "DOCKER_TLS_VERIFY",
-    "XDG_CONFIG_HOME",
 )
 
 
-def _dummy_env() -> dict[str, str]:
-    env = {k: os.environ[k] for k in _PASSTHROUGH_ENV_KEYS if os.environ.get(k)}
-    spec = tomllib.loads((ROOT / "spec.toml").read_text(encoding="utf-8"))
-    for name in spec.get("secrets", {}):
-        # 确定性假密钥：长度充足、字符安全，且不会与真实密码混淆
-        digest = hashlib.sha256(f"fixture-only::{name}".encode()).hexdigest()
-        env[str(name)] = f"FixtureDummy_{digest[:28]}"
-    # 只给非默认测试端口留空（全部走 compose 默认端口），确保 CI 与本地结果一致
-    return env
+def _clean_env() -> dict[str, str]:
+    """最小子进程环境：不继承端口、COMPOSE_*、密钥或镜像变量。"""
+    return {k: os.environ[k] for k in _PASSTHROUGH_ENV_KEYS if os.environ.get(k)}
 
 
 def _project_service(cfg: dict[str, Any], temp_root: Path) -> dict[str, Any]:
-    raw_ports = cfg.get("ports") or []
-    ports = []
-    for p in raw_ports:
-        if not isinstance(p, dict):
-            continue
-        ports.append(
-            {
-                "host_ip": str(p.get("host_ip") or "0.0.0.0"),
-                "protocol": str(p.get("protocol") or "tcp"),
-                "published": str(p.get("published") or ""),
-                "target": int(p.get("target") or 0),
-            }
+    ports = sorted(
+        (
+            {"published": str(p.get("published") or ""), "target": int(p.get("target") or 0)}
+            for p in (cfg.get("ports") or [])
+            if isinstance(p, dict)
+        ),
+        key=lambda x: (x["published"], x["target"]),
+    )
+    depends_on = dict(
+        sorted(
+            (str(k), str(v.get("condition", "service_started")) if isinstance(v, dict) else str(v))
+            for k, v in (cfg.get("depends_on") or {}).items()
         )
-    ports.sort(key=lambda x: (x["protocol"], x["published"], x["target"]))
-
-    raw_dep = cfg.get("depends_on") or {}
-    depends_on: dict[str, dict[str, str]] = {}
-    if isinstance(raw_dep, dict):
-        for dep_name, dep_meta in raw_dep.items():
-            condition = (
-                str(dep_meta.get("condition", "service_started"))
-                if isinstance(dep_meta, dict)
-                else "service_started"
-            )
-            depends_on[str(dep_name)] = {"condition": condition}
-    depends_on = dict(sorted(depends_on.items()))
-
+    )
     volumes = []
     for m in cfg.get("volumes") or []:
         if not isinstance(m, dict):
             continue
-        vtype = str(m.get("type") or "")
-        source = str(m.get("source") or "")
+        vtype, source = str(m.get("type") or ""), str(m.get("source") or "")
         if vtype == "bind" and source:
-            rel = Path(source).resolve().relative_to(temp_root)
-            source = f"<ROOT>/{rel.as_posix()}"
-        volumes.append(
-            {
-                "source": source,
-                "target": str(m.get("target") or ""),
-                "type": vtype,
-            }
-        )
+            source = f"<ROOT>/{Path(source).resolve().relative_to(temp_root).as_posix()}"
+        volumes.append({"source": source, "target": str(m.get("target") or ""), "type": vtype})
     volumes.sort(key=lambda x: (x["type"], x["source"], x["target"]))
-
-    raw_env = cfg.get("environment") or {}
-    environment = {str(k): (str(v) if v is not None else "") for k, v in sorted(raw_env.items())}
-    raw_mem = cfg.get("mem_limit") or 0
-    mem_int = int(raw_mem) if str(raw_mem).isdigit() else int(float(raw_mem))
 
     return {
         "depends_on": depends_on,
-        "environment": environment,
         "image": str(cfg.get("image") or ""),
-        "mem_limit": str(mem_int),
+        "mem_limit": str(int(cfg.get("mem_limit") or 0)),
         "ports": ports,
         "profiles": sorted(str(p) for p in (cfg.get("profiles") or [])),
         "tmpfs": sorted(str(t) for t in (cfg.get("tmpfs") or [])),
@@ -133,25 +89,24 @@ def render_fixture() -> str:
         compose_copy = tmp / "compose.yaml"
         shutil.copy2(ROOT / "compose.yaml", compose_copy)
         shutil.copytree(ROOT / "config", tmp / "config")
-        argv = [
-            "docker",
-            "compose",
-            "-p",
-            _PROJECT_ENV,
-            "-f",
-            str(compose_copy),
-            "--project-directory",
-            str(tmp),
-            "--profile",
-            "*",
-            "config",
-            "--format",
-            "json",
-        ]
         proc = subprocess.run(
-            argv,
+            [
+                "docker",
+                "compose",
+                "-p",
+                "dev-infra-fixture-isolated",
+                "-f",
+                str(compose_copy),
+                "--project-directory",
+                str(tmp),
+                "--profile",
+                "*",
+                "config",
+                "--format",
+                "json",
+            ],
             cwd=str(tmp),
-            env=_dummy_env(),
+            env=_clean_env(),
             text=True,
             capture_output=True,
             timeout=120,
@@ -160,8 +115,7 @@ def render_fixture() -> str:
             raise SystemExit(
                 f"❌ docker compose config 导出失败（rc={proc.returncode}）：\n{proc.stderr.strip()}"
             )
-        data = json.loads(proc.stdout)
-        services = data.get("services") or {}
+        services = json.loads(proc.stdout).get("services") or {}
         projection = {name: _project_service(services[name], tmp) for name in FIXTURE_SERVICES}
     return json.dumps(projection, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 

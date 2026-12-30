@@ -1,15 +1,10 @@
 {
   "caddy": {
     "depends_on": {},
-    "environment": {
-      "TZ": "Asia/Shanghai"
-    },
     "image": "caddy:2.11.9",
     "mem_limit": "268435456",
     "ports": [
       {
-        "host_ip": "127.0.0.1",
-        "protocol": "tcp",
         "published": "8080",
         "target": 80
       }
@@ -43,29 +38,10 @@
   },
   "kafka": {
     "depends_on": {},
-    "environment": {
-      "CLUSTER_ID": "5L6g3nShT-eMCtK--X86sw",
-      "KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092",
-      "KAFKA_AUTO_CREATE_TOPICS_ENABLE": "true",
-      "KAFKA_CONTROLLER_LISTENER_NAMES": "CONTROLLER",
-      "KAFKA_CONTROLLER_QUORUM_VOTERS": "1@kafka:9093",
-      "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": "0",
-      "KAFKA_HEAP_OPTS": "-Xms512m -Xmx512m",
-      "KAFKA_INTER_BROKER_LISTENER_NAME": "PLAINTEXT",
-      "KAFKA_LISTENERS": "PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092",
-      "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT",
-      "KAFKA_LOG_DIRS": "/var/lib/kafka/data",
-      "KAFKA_NODE_ID": "1",
-      "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
-      "KAFKA_PROCESS_ROLES": "broker,controller",
-      "TZ": "Asia/Shanghai"
-    },
     "image": "apache/kafka:4.3.2",
     "mem_limit": "1610612736",
     "ports": [
       {
-        "host_ip": "127.0.0.1",
-        "protocol": "tcp",
         "published": "9092",
         "target": 9092
       }
@@ -87,25 +63,12 @@
   },
   "mongo-express": {
     "depends_on": {
-      "mongodb": {
-        "condition": "service_healthy"
-      }
-    },
-    "environment": {
-      "ME_CONFIG_BASICAUTH": "true",
-      "ME_CONFIG_BASICAUTH_PASSWORD": "FixtureDummy_744bfa370495d34fc8b9990ec5c9",
-      "ME_CONFIG_BASICAUTH_USERNAME": "admin",
-      "ME_CONFIG_MONGODB_ADMINPASSWORD": "FixtureDummy_744bfa370495d34fc8b9990ec5c9",
-      "ME_CONFIG_MONGODB_ADMINUSERNAME": "root",
-      "ME_CONFIG_MONGODB_URL": "mongodb://root:FixtureDummy_744bfa370495d34fc8b9990ec5c9@mongodb:27017/",
-      "TZ": "Asia/Shanghai"
+      "mongodb": "service_healthy"
     },
     "image": "mongo-express:1.0.2",
     "mem_limit": "268435456",
     "ports": [
       {
-        "host_ip": "127.0.0.1",
-        "protocol": "tcp",
         "published": "8081",
         "target": 8081
       }
@@ -118,17 +81,10 @@
   },
   "mysql": {
     "depends_on": {},
-    "environment": {
-      "MYSQL_DATABASE": "",
-      "MYSQL_ROOT_PASSWORD": "FixtureDummy_c638a5e678b30ba3120fb0417b29",
-      "TZ": "Asia/Shanghai"
-    },
     "image": "mysql:8.4.13",
     "mem_limit": "1073741824",
     "ports": [
       {
-        "host_ip": "127.0.0.1",
-        "protocol": "tcp",
         "published": "3306",
         "target": 3306
       }
@@ -145,15 +101,10 @@
   },
   "nginx": {
     "depends_on": {},
-    "environment": {
-      "TZ": "Asia/Shanghai"
-    },
     "image": "nginx:1.30.9",
     "mem_limit": "268435456",
     "ports": [
       {
-        "host_ip": "127.0.0.1",
-        "protocol": "tcp",
         "published": "8080",
         "target": 80
       }

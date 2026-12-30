@@ -113,10 +113,11 @@
 
 - 规则全是吃普通 `dict` / 字符串的纯函数，单测直接传 dict 断言结果，**不需要也不许写内存 Fake 容器/Compose**。
 - 解析 compose 输出的测试用 `tests/fixtures/compose_services.json`：由 `scripts/update_compose_fixture.py`
-  在独立临时目录复制 `compose.yaml` 与 `config/` 后，以最小环境白名单和固定假密钥执行 `docker compose config`
-  导出 5 服务最小语义投影，把 bind `source` 归一化为 `<ROOT>/...`（绝不读取根目录真实 `.env` 密钥）。
-  保持只投影 `image/ports/depends_on/mem_limit/profiles/tmpfs/volumes/environment` 并按稳定顺序排序，避免跨 Compose
-  小版本或临时目录路径产生假差异；`--check`（已纳入 `mise run fixture-check`）在 CI 校验同步。
+  在独立临时目录复制 `compose.yaml` 与 `config/` 后，以最小环境白名单执行 `docker compose config`
+  （不继承任何密钥/端口变量；compose.yaml 密钥引用均带 `${VAR:-}` 默认值，无需假密钥兜底）。
+  只投影测试与预检用到的 `image/ports/depends_on/mem_limit/profiles/tmpfs/volumes`（不导出 `environment`，
+  从结构上杜绝密钥进入 fixture），bind `source` 归一化为 `<ROOT>/...`；`--check`（`mise run fixture-check`）直接校验同步，
+  单测只断言 fixture 字段契约，不额外加载生成器私有函数做重复测试。
 - 端到端行为交给 `./scripts/smoke.sh`（`mise run smoke`）和 CI 的真实 Docker：冒烟脚本复制文件到临时目录并把顶层项目名改为
   `dev-infra-smoke-<随机 8 位 hex>`（另一对照项目加 `-other` 后缀），支持多终端并发且不影响本机正在跑的 `dev-infra`；
   清理调用显式 `env -u COMPOSE_PROJECT_NAME docker compose ...`；结束用 trap 兜底清理容器与卷，并保留 `done_ok` 防 Bash 3.2 假绿。

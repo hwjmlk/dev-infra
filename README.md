@@ -139,7 +139,7 @@ devinfra/
   preflight.py    预检与 doctor 纯函数规则 + 采集编排（只报 FAIL/WARN）
   cli.py          原生 argparse 子命令与生命周期透传
 scripts/smoke.sh  隔离环境下的真实 Docker 端到端冒烟测试（随机项目名，支持并发）
-scripts/update_compose_fixture.py  在临时目录隔离导出 5 服务 compose 测试切片（脱敏、路径归一化，支持 --check）
+scripts/update_compose_fixture.py  在临时目录隔离导出 5 服务 compose 测试切片（仅最小字段、不含密钥字段）
 mise.toml         本地与 CI 共用的检查任务表（仅 [tasks]，不锁工具版本）
 tests/            单元测试（纯函数传 dict + 可复现 compose JSON fixture + 临时文件与 subprocess 边界实测）
 docs/             中间件踩坑说明（pitfalls.md）与维护者实现笔记（implementation-notes.md）
