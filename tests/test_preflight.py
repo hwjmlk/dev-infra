@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from devinfra import docker, preflight
-from devinfra.docker import UsageError
-from devinfra.envfile import SecretSpec, SlotSpec, Spec
+from devinfra.docker import COMPOSE_FILE, DevError, UsageError
+from devinfra.envfile import SecretSpec, SlotSpec, Spec, load_spec
 
 FIXTURE = Path(__file__).parent / "fixtures" / "compose_services.json"
 
@@ -180,7 +181,7 @@ class RulesTest(unittest.TestCase):
             "ROCKETMQ_HOST": "host.docker.internal",
         }
         # .env 写错的 BIND_ADDR 必须原样暴露给校验，不能被默认值掩盖
-        bind, infra, rmq = preflight.host_settings({"BIND_ADDR": "localhost"}, {}, defaults)
+        bind = preflight.host_settings({"BIND_ADDR": "localhost"}, {}, defaults)[0]
         self.assertEqual(bind, "localhost")
         self.assertIsNotNone(preflight.validate_bind_addr(bind))
         # 进程环境非空值优先于 .env
@@ -345,11 +346,6 @@ class RulesTest(unittest.TestCase):
         self.assertIn("NACOS_GRPC_PORT=19848", issue.fix)
 
     def test_compose_secret_refs_all_use_colon_dash_default(self) -> None:
-        import re
-
-        from devinfra.docker import COMPOSE_FILE
-        from devinfra.envfile import load_spec
-
         secret_names = set(load_spec().secret_names)
         refs = re.findall(
             r"(?<!\$)\$\{([A-Z0-9_]+)([^}]*)\}", COMPOSE_FILE.read_text(encoding="utf-8")
@@ -386,6 +382,7 @@ class RunChecksWiringTest(unittest.TestCase):
         running: dict[str, dict[str, str]] | None = None,
         auth_ok: bool | None = True,
         spec: Spec | None = None,
+        fail_probe: str | None = None,
     ) -> list[preflight.Issue]:
         env_values = {
             "MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1",
@@ -418,6 +415,12 @@ class RunChecksWiringTest(unittest.TestCase):
             "redis": {"environment": {"REDIS_PASSWORD": "${REDIS_PASSWORD:-}"}},
         }
         defaults = {"BIND_ADDR": "127.0.0.1"}
+
+        def boom() -> object:
+            raise DevError("simulated docker ps failure")
+
+        probe_containers = boom if fail_probe == "project_containers" else (lambda: running or {})
+        probe_ports = boom if fail_probe == "published_ports" else (lambda: [])
         with tempfile.TemporaryDirectory() as td:
             env_path = Path(td) / ".env"
             env_path.write_text("BIND_ADDR=127.0.0.1\n", encoding="utf-8")
@@ -439,9 +442,9 @@ class RunChecksWiringTest(unittest.TestCase):
                     compose_config=lambda raw=False: {
                         "services": raw_services if raw else services
                     },
-                    project_containers=lambda: running or {},
+                    project_containers=probe_containers,
                     image_volumes_batch=lambda refs: {},
-                    published_ports=lambda: [],
+                    published_ports=probe_ports,
                     port_listeners=lambda: listeners if listeners is not None else {},
                     port_connectable=lambda port, host="127.0.0.1": False,
                     project_name=lambda: "dev-infra",
@@ -473,7 +476,6 @@ class RunChecksWiringTest(unittest.TestCase):
         self.assertTrue(all(i.level != "FAIL" for i in bad))  # 仅 WARN 告警
 
     def test_restarting_container_still_counts_for_slot_conflict(self) -> None:
-
         spec = Spec(secrets={}, slots={"web": SlotSpec("web", ("mysql", "redis"), "Web")})
         restarting = {"mysql": {"state": "restarting", "name": "dev-infra-mysql-1"}}
         issues = self._run(targets=["redis"], strict=True, running=restarting, spec=spec)
@@ -485,62 +487,15 @@ class RunChecksWiringTest(unittest.TestCase):
         )
 
     def test_container_state_failure_blocks_with_single_root_fail(self) -> None:
-        issues = self._run_with_probe_failure("project_containers")
+        issues = self._run(targets=["mysql"], strict=True, fail_probe="project_containers")
         fails = [i for i in issues if i.level == "FAIL"]
         self.assertTrue(any("容器状态" in i.message for i in fails))
 
     def test_published_ports_failure_reports_fail_without_blocking_memory(self) -> None:
-        issues = self._run_with_probe_failure("published_ports")
+        issues = self._run(targets=["mysql"], strict=True, fail_probe="published_ports")
         self.assertTrue(any(i.level == "FAIL" and "端口映射" in i.message for i in issues))
         # 容器状态读取正常时不应把内存检查一起短路掉
         self.assertFalse(any("无法读取本项目容器状态" in i.message for i in issues))
-
-    def _run_with_probe_failure(self, probe_name: str) -> list[preflight.Issue]:
-        from devinfra.docker import DevError
-
-        def boom() -> object:
-            raise DevError("simulated docker ps failure")
-
-        spec = Spec(secrets={"MYSQL_ROOT_PASSWORD": SecretSpec("MYSQL_ROOT_PASSWORD")}, slots={})
-        services = {
-            "mysql": {
-                "image": "mysql:8.4.13",
-                "ports": [{"published": "3306", "target": 3306, "host_ip": "127.0.0.1"}],
-                "mem_limit": "1073741824",
-                "environment": {"MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1"},
-            }
-        }
-        raw_services = {
-            "mysql": {"environment": {"MYSQL_ROOT_PASSWORD": "${MYSQL_ROOT_PASSWORD:-}"}}
-        }
-        with tempfile.TemporaryDirectory() as td:
-            env_path = Path(td) / ".env"
-            env_path.write_text("", encoding="utf-8")
-            env_path.chmod(0o600)
-            ex_path = Path(td) / ".env.example"
-            ex_path.write_text(preflight.render_example(spec, {}), encoding="utf-8")
-            with (
-                patch.object(preflight, "DOTENV_PATH", env_path),
-                patch.object(preflight, "EXAMPLE_PATH", ex_path),
-                patch.object(preflight, "compose_var_defaults", return_value={}),
-                patch.dict("os.environ", {}, clear=True),
-                patch.multiple(
-                    preflight.docker,
-                    compose_version=lambda: "2.29.7",
-                    docker_mem_total=lambda: 8 * 1024**3,
-                    compose_config=lambda raw=False: {
-                        "services": raw_services if raw else services
-                    },
-                    compose_env=lambda: {"MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1"},
-                    project_containers=boom if probe_name == "project_containers" else lambda: {},
-                    published_ports=boom if probe_name == "published_ports" else lambda: [],
-                    image_volumes_batch=lambda refs: {},
-                    port_listeners=lambda: {},
-                    port_connectable=lambda port, host="127.0.0.1": False,
-                    project_name=lambda: "dev-infra",
-                ),
-            ):
-                return preflight.run_checks(spec, targets=["mysql"], strict=True)
 
     def test_missing_compose_short_circuits_without_cascading(self) -> None:
         spec = Spec(secrets={"MYSQL_ROOT_PASSWORD": SecretSpec("MYSQL_ROOT_PASSWORD")}, slots={})
@@ -561,8 +516,6 @@ class RunChecksWiringTest(unittest.TestCase):
         self.assertIn("docker compose", fails[0].message)
 
     def test_compose_config_error_is_single_fail_not_fake_secret_or_port_noise(self) -> None:
-        from devinfra.docker import DevError
-
         spec = Spec(secrets={"MYSQL_ROOT_PASSWORD": SecretSpec("MYSQL_ROOT_PASSWORD")}, slots={})
         with tempfile.TemporaryDirectory() as td:
             env_path = Path(td) / ".env"
@@ -588,8 +541,6 @@ class RunChecksWiringTest(unittest.TestCase):
 
 class DotenvReadErrorTest(unittest.TestCase):
     def test_non_utf8_dotenv_raises_deverror(self) -> None:
-        from devinfra.docker import DevError
-
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / ".env"
             p.write_bytes(b"MYSQL_PORT=\xff\xfe\n")
