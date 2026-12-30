@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from devinfra import docker, preflight
 from devinfra.cli import _cmd_compose, _print_issues, build_parser, main
+from devinfra.envfile import Spec
 
 
 class CliContractTest(unittest.TestCase):
@@ -84,7 +85,6 @@ class CliBehaviorTest(unittest.TestCase):
         m_pass.assert_called_once()
 
     def test_restart_without_targets_only_restarts_running_services(self) -> None:
-
         containers = {
             "redis": {"state": "running", "name": "dev-infra-redis-1"},
             "mysql": {"state": "exited", "name": "dev-infra-mysql-1"},
@@ -120,8 +120,6 @@ class CliBehaviorTest(unittest.TestCase):
         m_pass.assert_not_called()
 
     def test_restart_without_running_services_is_noop_success(self) -> None:
-        from devinfra.cli import main
-
         with (
             patch.object(docker, "compose_config", return_value={"services": {"redis": {}}}),
             patch.object(
@@ -148,10 +146,10 @@ class CliBehaviorTest(unittest.TestCase):
 
 
 class PureDockerHelpersTest(unittest.TestCase):
-    def test_compose_base_profiles_and_mem_format(self) -> None:
-        argv = docker.compose_base(["mq"])
+    def test_compose_base_pins_profile_and_mem_format(self) -> None:
+        argv = docker.compose_base()
         self.assertIn("--profile", argv)
-        self.assertEqual(argv[argv.index("--profile") + 1], "mq")
+        self.assertEqual(argv[argv.index("--profile") + 1], "*")
         self.assertIn("-p", argv)
         self.assertEqual(argv[argv.index("-p") + 1], docker.project_name())
         self.assertEqual(docker.format_mem(1024**3), "1g")
@@ -255,8 +253,6 @@ class CliCommandBehaviorTest(unittest.TestCase):
         self.assertEqual(argv[-3:], ["down", "-v", "--remove-orphans"])
 
     def test_up_dry_run_and_failed_preflight_do_not_passthrough(self) -> None:
-        from devinfra.envfile import Spec
-
         spec = Spec(secrets={}, slots={})
         with (
             patch("devinfra.cli.load_spec", return_value=spec),

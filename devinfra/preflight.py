@@ -35,6 +35,7 @@ _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _VAR_REF_RE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)")
 _PURE_ENV_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$")
 _PORT_VAR_RE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*):-\d+\}:(\d+)")
+_WILDCARD_HOSTS = frozenset({"", "*", "0.0.0.0", "::"})
 
 
 class PortBinding(NamedTuple):
@@ -94,8 +95,7 @@ def dep_closure(names: list[str], services: dict[str, Any]) -> list[str]:
             continue
         seen.append(n)
         deps = services[n].get("depends_on") or {}
-        dep_names = list(deps) if isinstance(deps, dict) else list(deps)
-        queue.extend(d for d in dep_names if d not in seen)
+        queue.extend(d for d in deps if d not in seen)
     return seen
 
 
@@ -112,8 +112,7 @@ def reverse_dependents(
             if name in affected or name not in services:
                 continue
             deps = services[name].get("depends_on") or {}
-            dep_names = set(deps) if isinstance(deps, dict) else set(deps)
-            if dep_names & affected:
+            if set(deps) & affected:
                 affected.add(name)
                 bad.add(name)
                 changed = True
@@ -126,10 +125,11 @@ def _referenced_vars(node: Any) -> set[str]:
 
 def required_secrets_for(raw_services: dict[str, Any], names: list[str], spec: Spec) -> list[str]:
     """服务原始字符串引用的 ${VAR} 与 spec.toml [secrets] 取交集，自动得到所需密钥。"""
+    secret_names = set(spec.secret_names)
     needed: set[str] = set()
     for n in names:
         if n in raw_services:
-            needed |= _referenced_vars(raw_services[n]) & set(spec.secret_names)
+            needed |= _referenced_vars(raw_services[n]) & secret_names
     return [k for k in spec.secret_names if k in needed]
 
 
@@ -327,10 +327,16 @@ def bind_ips_overlap(a: str, b: str) -> bool:
     """两个绑定 IP 是否重叠：通配地址覆盖一切，具体 IP 只在相同时冲突。"""
     left = (a or "0.0.0.0").strip("[]")
     right = (b or "0.0.0.0").strip("[]")
-    wildcards = {"*", "0.0.0.0", "::"}
-    if left in wildcards or right in wildcards:
+    if left in _WILDCARD_HOSTS or right in _WILDCARD_HOSTS:
         return True
     return left == right
+
+
+def _overlapping_descs(
+    port: int, bind_ip: str, entries: Iterable[tuple[int, str, str]]
+) -> list[str]:
+    """entries 中与 (port, bind_ip) 同端口且绑定地址重叠的描述列表。"""
+    return [desc for p, ip, desc in entries if p == port and bind_ips_overlap(ip, bind_ip)]
 
 
 def check_ports(
@@ -367,9 +373,7 @@ def check_ports(
         if (b.service, b.port, b.bind_ip) in reported:
             continue
         reported.add((b.service, b.port, b.bind_ip))
-        owners = sorted(
-            {name for op, oip, name in owned if op == b.port and bind_ips_overlap(oip, b.bind_ip)}
-        )
+        owners = sorted(set(_overlapping_descs(b.port, b.bind_ip, owned)))
         if owners:
             others = [name for name in owners if name != b.service]
             if others:
@@ -381,9 +385,7 @@ def check_ports(
                     )
                 )
             continue
-        descs = [
-            desc for bp, bip, desc in busy if bp == b.port and bind_ips_overlap(bip, b.bind_ip)
-        ]
+        descs = _overlapping_descs(b.port, b.bind_ip, busy)
         if not descs:
             continue
         cand = suggest_port(b.port, unavailable)
@@ -540,16 +542,10 @@ def external_busy_ports(
     """
     busy: dict[tuple[int, str], str] = {}
     for b in sorted(set(bindings)):
-        if any(op == b.port and bind_ips_overlap(oip, b.bind_ip) for op, oip, _ in owned):
+        if _overlapping_descs(b.port, b.bind_ip, owned):
             continue
-        desc = next(
-            (
-                d
-                for op, oip, d in docker_owners
-                if op == b.port and bind_ips_overlap(oip, b.bind_ip)
-            ),
-            "",
-        )
+        owners = _overlapping_descs(b.port, b.bind_ip, docker_owners)
+        desc = owners[0] if owners else ""
         if not desc and listeners is not None:
             for lip, cmd, pid in listeners.get(b.port, []):
                 if bind_ips_overlap(lip, b.bind_ip):
@@ -731,10 +727,10 @@ def _port_stage(
     listeners = docker.port_listeners()
     connectable: set[tuple[int, str]] = set()
     for b in bindings:
-        if any(op == b.port and bind_ips_overlap(oip, b.bind_ip) for op, oip, _ in owned):
+        if _overlapping_descs(b.port, b.bind_ip, owned):
             continue
         host = b.bind_ip.strip("[]")
-        probe_host = "127.0.0.1" if host in ("", "*", "0.0.0.0", "::") else host
+        probe_host = "127.0.0.1" if host in _WILDCARD_HOSTS else host
         if docker.port_connectable(b.port, probe_host):
             connectable.add((b.port, b.bind_ip))
     busy = external_busy_ports(bindings, listeners, docker_owners, owned, connectable)

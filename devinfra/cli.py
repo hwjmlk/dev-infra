@@ -76,7 +76,7 @@ def _do_up(
         print(f"❌ 预检未通过（{fails} 项阻断），未执行任何变更。", file=sys.stderr)
         return 1
 
-    argv = docker.compose_base(["*"]) + [
+    argv = docker.compose_base() + [
         "up",
         "-d",
         "--wait",
@@ -138,23 +138,23 @@ def _cmd_up(ns: argparse.Namespace) -> int:
 
 def _cmd_down(ns: argparse.Namespace) -> int:
     if not ns.targets:
-        return docker.passthrough(docker.compose_base(["*"]) + ["down", "--remove-orphans"])
+        return docker.passthrough(docker.compose_base() + ["down", "--remove-orphans"])
     cfg = _compose_services()
     svcs = preflight.expand_targets(ns.targets, cfg)
     _guard_running_deps(svcs, cfg, ns.force, "移除")
-    rc = docker.passthrough(docker.compose_base(["*"]) + ["stop"] + svcs)
+    rc = docker.passthrough(docker.compose_base() + ["stop"] + svcs)
     if rc != 0:
         return rc
-    return docker.passthrough(docker.compose_base(["*"]) + ["rm", "-f"] + svcs)
+    return docker.passthrough(docker.compose_base() + ["rm", "-f"] + svcs)
 
 
 def _cmd_stop(ns: argparse.Namespace) -> int:
     if not ns.targets:
-        return docker.passthrough(docker.compose_base(["*"]) + ["stop"])
+        return docker.passthrough(docker.compose_base() + ["stop"])
     cfg = _compose_services()
     svcs = preflight.expand_targets(ns.targets, cfg)
     _guard_running_deps(svcs, cfg, ns.force, "停止")
-    return docker.passthrough(docker.compose_base(["*"]) + ["stop"] + svcs)
+    return docker.passthrough(docker.compose_base() + ["stop"] + svcs)
 
 
 def _cmd_restart(ns: argparse.Namespace) -> int:
@@ -182,11 +182,11 @@ def _cmd_restart(ns: argparse.Namespace) -> int:
         if not svcs:
             print("当前没有运行中的服务可重启。")
             return 0
-    return docker.passthrough(docker.compose_base(["*"]) + ["restart"] + svcs)
+    return docker.passthrough(docker.compose_base() + ["restart"] + svcs)
 
 
 def _cmd_pull(ns: argparse.Namespace) -> int:
-    argv = docker.compose_base(["*"]) + ["pull"]
+    argv = docker.compose_base() + ["pull"]
     if ns.targets:
         cfg = _compose_services()
         argv += preflight.expand_targets(ns.targets, cfg)
@@ -194,22 +194,21 @@ def _cmd_pull(ns: argparse.Namespace) -> int:
 
 
 def _cmd_ps(ns: argparse.Namespace) -> int:
-    argv = docker.compose_base(["*"]) + ["ps"]
+    argv = docker.compose_base() + ["ps"]
     if ns.all:
         argv.append("-a")
     return docker.passthrough(argv)
 
 
-def _single_service(name: str) -> dict[str, Any]:
+def _require_service(name: str) -> None:
     cfg = _compose_services()
     if name not in cfg:
         raise UsageError(f"未知服务：{name}（可用：{', '.join(sorted(cfg))}）")
-    return cfg[name]
 
 
 def _cmd_logs(ns: argparse.Namespace) -> int:
-    _single_service(ns.service)
-    argv = docker.compose_base(["*"]) + ["logs"]
+    _require_service(ns.service)
+    argv = docker.compose_base() + ["logs"]
     if ns.follow:
         argv.append("-f")
     if ns.tail is not None:
@@ -221,13 +220,13 @@ def _cmd_logs(ns: argparse.Namespace) -> int:
 
 
 def _cmd_exec(ns: argparse.Namespace) -> int:
-    _single_service(ns.service)
+    _require_service(ns.service)
     cmd = list(ns.command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         raise UsageError("用法：./dev exec <服务> -- <命令...>")
-    argv = docker.compose_base(["*"]) + ["exec"]
+    argv = docker.compose_base() + ["exec"]
     if not sys.stdin.isatty():
         argv.append("-T")  # 非交互管道环境避免报 "input device is not a TTY"
     argv += [ns.service] + cmd
@@ -274,7 +273,7 @@ def _cmd_clean(ns: argparse.Namespace) -> int:
             print("已取消。")
             return 1
     print("说明：仅删除容器与数据卷，保留 .env 密钥文件。", file=sys.stderr)
-    return docker.passthrough(docker.compose_base(["*"]) + ["down", "-v", "--remove-orphans"])
+    return docker.passthrough(docker.compose_base() + ["down", "-v", "--remove-orphans"])
 
 
 # docker compose 全局参数中可改变项目或编排文件归属的选项；透传时一律禁止覆盖。
@@ -309,6 +308,10 @@ def _cmd_compose(ns: argparse.Namespace) -> int:
     return docker.passthrough(["docker", "compose", "-p", docker.project_name()] + args)
 
 
+def _add_targets(p: argparse.ArgumentParser, help_text: str) -> None:
+    p.add_argument("targets", nargs="*", metavar="目标", help=help_text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="./dev",
@@ -328,9 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_init)
 
     p = sub.add_parser("up", help="预检并启动服务或分组（默认 core）")
-    p.add_argument(
-        "targets", nargs="*", metavar="目标", help="服务名或分组名（如 mysql、kafka、mq、core）"
-    )
+    _add_targets(p, "服务名或分组名（如 mysql、kafka、mq、core）")
     p.add_argument(
         "--force", action="store_true", help="跳过端口与内存预算检查（密钥/host 检查仍执行）"
     )
@@ -344,28 +345,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_up)
 
     p = sub.add_parser("down", help="移除容器（保留数据卷与 .env）；不带目标时移除整个项目")
-    p.add_argument("targets", nargs="*", metavar="目标", help="服务名或分组名；不带则整个项目 down")
+    _add_targets(p, "服务名或分组名；不带则整个项目 down")
     p.add_argument("--force", action="store_true", help="忽略反向依赖保护强制移除")
     p.set_defaults(func=_cmd_down)
 
     p = sub.add_parser("stop", help="停止容器但不删除；不带目标时停止全部服务")
-    p.add_argument("targets", nargs="*", metavar="目标", help="服务名或分组名")
+    _add_targets(p, "服务名或分组名")
     p.add_argument("--force", action="store_true", help="忽略反向依赖保护强制停止")
     p.set_defaults(func=_cmd_stop)
 
     p = sub.add_parser(
         "restart", help="重启服务（无目标只重启运行中服务；--recreate 走完整预检与重建）"
     )
-    p.add_argument(
-        "targets", nargs="*", metavar="目标", help="服务名或分组名（默认当前运行中的服务）"
-    )
+    _add_targets(p, "服务名或分组名（默认当前运行中的服务）")
     p.add_argument("--recreate", action="store_true", help="按 up --force-recreate 流程预检并重建")
     p.add_argument("--force", action="store_true", help="配合 --recreate 跳过端口与内存检查")
     p.add_argument("--wait-timeout", type=int, default=300, help="--recreate 时的健康检查超时秒数")
     p.set_defaults(func=_cmd_restart)
 
     p = sub.add_parser("pull", help="拉取镜像（默认全部服务）")
-    p.add_argument("targets", nargs="*", metavar="目标", help="服务名或分组名")
+    _add_targets(p, "服务名或分组名")
     p.set_defaults(func=_cmd_pull)
 
     p = sub.add_parser("ps", help="查看容器状态与端口映射（透传 docker compose ps）")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ class ProjectNameIsolationTest(unittest.TestCase):
                 self.assertEqual(docker.project_name(), "my-stack")
 
     def test_compose_base_pins_project_name_with_p(self) -> None:
-        argv = docker.compose_base(["mq"])
+        argv = docker.compose_base()
         self.assertEqual(argv[:4], ["docker", "compose", "-p", docker.project_name()])
         self.assertIn("--profile", argv)
 
@@ -81,8 +82,6 @@ class DockerQueryFailureTest(unittest.TestCase):
                 "NetworkSettings": {"Ports": {"8080/tcp": [{"HostIp": "", "HostPort": "8080"}]}},
             },
         ]
-        import json
-
         inspect_ok = subprocess.CompletedProcess(["docker"], 0, json.dumps(payload), "")
         with patch.object(docker, "run", side_effect=[ps_ok, inspect_ok]) as m_run:
             got = docker.published_ports()
@@ -128,9 +127,9 @@ class PortListenersParseTest(unittest.TestCase):
         self.assertEqual(got[9092], [("::1", "java", "200")])
         self.assertEqual(got[8080], [("192.168.1.5", "nginx", "300")])
 
-    def test_compose_missing_hint_mentions_kiri_when_plugin_exists(self) -> None:
+    def test_compose_missing_hint_mentions_compose(self) -> None:
         hint = docker.compose_missing_hint()
-        self.assertTrue("Compose" in hint and len(hint) > 10)
+        self.assertIn("Compose", hint)
 
 
 class PassthroughAndParserTest(unittest.TestCase):

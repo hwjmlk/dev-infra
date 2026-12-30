@@ -83,8 +83,9 @@ def passthrough(argv: list[str]) -> int:
         return 130
 
 
-def compose_base(profiles: list[str] | tuple[str, ...] = ()) -> list[str]:
-    argv = [
+def compose_base() -> list[str]:
+    """固定项目名、编排文件与 ``--profile '*'``（调用方按展开后的具体服务名操作）。"""
+    return [
         "docker",
         "compose",
         "-p",
@@ -93,10 +94,9 @@ def compose_base(profiles: list[str] | tuple[str, ...] = ()) -> list[str]:
         str(COMPOSE_FILE),
         "--project-directory",
         str(ROOT),
+        "--profile",
+        "*",
     ]
-    for p in profiles:
-        argv += ["--profile", p]
-    return argv
 
 
 def project_name() -> str:
@@ -130,7 +130,7 @@ def compose_config(*, raw: bool = False) -> dict[str, Any]:
     """读取全 profile 的 compose 配置 JSON（raw=True 时不插值，不依赖 .env 值）。"""
     if raw in _config_cache:
         return _config_cache[raw]
-    argv = compose_base(["*"]) + ["config"]
+    argv = compose_base() + ["config"]
     if raw:
         argv.append("--no-interpolate")
     argv += ["--format", "json"]
@@ -153,7 +153,7 @@ def compose_env() -> dict[str, str]:
     Compose 对多行值输出未加引号的物理换行，纯文本格式本身无法无损区分续行与新键；
     预检密钥与 MySQL 验密不调用本函数，而是读取 compose JSON 中的服务 environment。
     """
-    proc = _run_read(compose_base(["*"]) + ["config", "--environment"], timeout=30)
+    proc = _run_read(compose_base() + ["config", "--environment"], timeout=30)
     if proc.returncode != 0:
         raise DevError(f"无法读取 compose 环境变量：{proc.stderr.strip()}")
     out: dict[str, str] = {}

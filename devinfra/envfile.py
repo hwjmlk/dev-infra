@@ -92,9 +92,9 @@ class Spec:
         return tuple(self.secrets)
 
 
-def load_spec(path: Path | None = None) -> Spec:
+def load_spec() -> Spec:
     """读取并轻量校验 spec.toml；格式非法时给出带字段路径的明确报错。"""
-    p = path or SPEC_PATH
+    p = SPEC_PATH
     try:
         data = tomllib.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError:
