@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import Any
 
@@ -23,9 +24,31 @@ def _compose_services() -> dict[str, Any]:
     return docker.compose_config()["services"]
 
 
+def _known_secret_values() -> list[str]:
+    """收集 .env 与进程环境中的密钥明文，供 CLI 输出边界统一脱敏。"""
+    try:
+        names = load_spec().secret_names
+    except DevError:
+        return []
+    dotenv = preflight.dotenv_values()
+    out: list[str] = []
+    for name in names:
+        for val in (os.environ.get(name, ""), dotenv.get(name, "")):
+            if val and val not in out:
+                out.append(val)
+    return out
+
+
 def _print_issues(issues: list[preflight.Issue]) -> tuple[int, int]:
     if issues:
-        print(preflight.format_issues(issues), file=sys.stderr)
+        secrets = _known_secret_values()
+        safe = [
+            preflight.Issue(
+                i.level, docker.redact(i.message, secrets), docker.redact(i.fix, secrets)
+            )
+            for i in issues
+        ]
+        print(preflight.format_issues(safe), file=sys.stderr)
     fails = sum(1 for i in issues if i.level == "FAIL")
     warns = len(issues) - fails
     return fails, warns
@@ -34,7 +57,11 @@ def _print_issues(issues: list[preflight.Issue]) -> tuple[int, int]:
 def _guard_running_deps(targets: list[str], cfg: dict[str, Any], force: bool, verb: str) -> None:
     if force:
         return
-    running = {s for s, info in docker.project_containers().items() if info["state"] == "running"}
+    running = {
+        s
+        for s, info in docker.project_containers().items()
+        if info["state"] in preflight.ACTIVE_STATES
+    }
     dependents = preflight.reverse_dependents(targets, cfg, running)
     if dependents:
         raise DevError(
@@ -148,7 +175,18 @@ def _cmd_restart(ns: argparse.Namespace) -> int:
             wait_timeout=ns.wait_timeout,
         )
     cfg = _compose_services()
-    svcs = preflight.expand_targets(ns.targets, cfg)
+    if ns.targets:
+        svcs = preflight.expand_targets(ns.targets, cfg)
+    else:
+        # 不带目标只重启当前活跃（运行中/重启中/已暂停）的服务，避免把已停掉的服务拉起
+        svcs = sorted(
+            s
+            for s, info in docker.project_containers().items()
+            if info["state"] in preflight.ACTIVE_STATES and s in cfg
+        )
+        if not svcs:
+            print("当前没有运行中的服务可重启。")
+            return 0
     return docker.passthrough(docker.compose_base(["*"]) + ["restart"] + svcs)
 
 
@@ -219,7 +257,7 @@ def _cmd_env(ns: argparse.Namespace) -> int:
     keys.discard("COMPOSE_PROJECT_NAME")
     secret_values = [values.get(k, "") for k in spec.secret_names]
     for k in sorted(keys):
-        val = values.get(k, defaults.get(k, ""))
+        val = values.get(k) or defaults.get(k, "")
         if k in spec.secrets:
             disp = "********" if val else '""（未设置）'
         else:
@@ -250,8 +288,9 @@ def _cmd_compose(ns: argparse.Namespace) -> int:
         args = args[1:]
     if not args:
         raise UsageError("用法：./dev compose -- <docker compose 参数...>")
-    # 不注入 profile、不设超时，原样透传（如 build / config --services / events）
-    return docker.passthrough(["docker", "compose"] + args)
+    # 不注入 profile、不设超时，原样透传（如 build / config --services / events）；
+    # 显式 -p 固定项目名并剥离环境 COMPOSE_PROJECT_NAME，避免 down -v 误伤其它项目
+    return docker.passthrough(["docker", "compose", "-p", docker.project_name()] + args)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -298,8 +337,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="忽略反向依赖保护强制停止")
     p.set_defaults(func=_cmd_stop)
 
-    p = sub.add_parser("restart", help="重启服务（--recreate 走完整预检与重建流程）")
-    p.add_argument("targets", nargs="*", metavar="目标", help="服务名或分组名（默认 core）")
+    p = sub.add_parser(
+        "restart", help="重启服务（无目标只重启运行中服务；--recreate 走完整预检与重建）"
+    )
+    p.add_argument(
+        "targets", nargs="*", metavar="目标", help="服务名或分组名（默认当前运行中的服务）"
+    )
     p.add_argument("--recreate", action="store_true", help="按 up --force-recreate 流程预检并重建")
     p.add_argument("--force", action="store_true", help="配合 --recreate 跳过端口与内存检查")
     p.add_argument("--wait-timeout", type=int, default=300, help="--recreate 时的健康检查超时秒数")
@@ -335,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_clean)
 
     p = sub.add_parser(
-        "compose", help="原样透传任意 docker compose 命令（不注入 profile、不设超时）"
+        "compose", help="透传 docker compose 命令（固定 -p 项目名、不注入 profile、不设超时）"
     )
     p.add_argument("args", nargs=argparse.REMAINDER, help="docker compose 参数（放在 -- 之后）")
     p.set_defaults(func=_cmd_compose)
@@ -352,10 +395,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(ns.func(ns))
     except UsageError as exc:
-        print(f"❌ {exc}", file=sys.stderr)
+        print(f"❌ {docker.redact(str(exc), _known_secret_values())}", file=sys.stderr)
         return 2
     except DevError as exc:
-        print(f"❌ {exc}", file=sys.stderr)
+        print(f"❌ {docker.redact(str(exc), _known_secret_values())}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr)

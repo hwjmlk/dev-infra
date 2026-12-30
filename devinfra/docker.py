@@ -20,7 +20,7 @@ EXAMPLE_PATH = ROOT / ".env.example"
 SAFE_HOST_OVERRIDES = {"BIND_ADDR": "127.0.0.1", "ROCKETMQ_HOST": "host.docker.internal"}
 
 _PORT_MAP_RE = re.compile(r":(\d+)->(\d+)/tcp")
-PROJECT_NAME_RE = re.compile(r"^name\s*:\s*([A-Za-z0-9_.-]+)", re.M)
+PROJECT_NAME_RE = re.compile(r'^name\s*:\s*["\']?([A-Za-z0-9_.-]+)["\']?\s*(?:#.*)?$', re.M)
 
 # 单次 CLI 调用内的只读配置缓存（CLI 生命周期极短，init 写 .env 后会主动清理）
 _config_cache: dict[bool, dict[str, Any]] = {}
@@ -34,6 +34,14 @@ class UsageError(DevError):
     """参数用法错误（CLI 退出码 2）。"""
 
 
+def _subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """子进程环境：剥离 COMPOSE_PROJECT_NAME，项目名统一由命令行 -p 显式锁定。"""
+    env = {k: v for k, v in os.environ.items() if k != "COMPOSE_PROJECT_NAME"}
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
 def run(
     argv: list[str],
     *,
@@ -41,9 +49,7 @@ def run(
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """捕获输出的非交互命令；stdin 固定 DEVNULL，避免子进程意外等待输入。"""
-    env = dict(os.environ)
-    if extra_env:
-        env.update(extra_env)
+    env = _subprocess_env(extra_env)
     try:
         return subprocess.run(
             argv,
@@ -63,12 +69,13 @@ def run(
 
 
 def passthrough(argv: list[str]) -> int:
-    """直接继承当前环境、stdin/stdout/stderr 执行，永不超时；返回子进程退出码。
+    """直接继承当前终端 stdin/stdout/stderr 执行，永不超时；返回子进程退出码。
 
     用于 logs -f、交互式 exec、compose 透传和 up：不经过 Python 管道转发，不缓冲输出。
+    环境变量会剥离 COMPOSE_PROJECT_NAME（项目名由 compose_base / -p 参数固定）。
     """
     try:
-        return subprocess.run(argv, cwd=ROOT).returncode
+        return subprocess.run(argv, cwd=ROOT, env=_subprocess_env()).returncode
     except FileNotFoundError:
         raise DevError(f"命令不存在：{argv[0]}") from None
     except KeyboardInterrupt:
@@ -76,7 +83,16 @@ def passthrough(argv: list[str]) -> int:
 
 
 def compose_base(profiles: list[str] | tuple[str, ...] = ()) -> list[str]:
-    argv = ["docker", "compose", "-f", str(COMPOSE_FILE), "--project-directory", str(ROOT)]
+    argv = [
+        "docker",
+        "compose",
+        "-p",
+        project_name(),
+        "-f",
+        str(COMPOSE_FILE),
+        "--project-directory",
+        str(ROOT),
+    ]
     for p in profiles:
         argv += ["--profile", p]
     return argv
@@ -159,6 +175,18 @@ def compose_version() -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
+def compose_missing_hint() -> str:
+    """docker compose 不可用时的可执行修复建议（覆盖 Kiri 自带插件未接入的场景）。"""
+    kiri_plugin = Path("/Applications/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose")
+    if kiri_plugin.is_file():
+        return (
+            "检测到本机安装了 Kiri，但其自带 Compose 插件未接入当前 docker CLI。执行：\n"
+            f"    mkdir -p ~/.docker/cli-plugins && ln -sf {kiri_plugin} ~/.docker/cli-plugins/docker-compose\n"
+            "    也可运行 kiri setup --use 后重试"
+        )
+    return "安装 Docker Compose 插件（需 >= 2.24.0，支持 2.x / 5.x，确认 docker compose version 可执行）"
+
+
 def docker_mem_total() -> int | None:
     proc = run(["docker", "info", "--format", "{{.MemTotal}}"], timeout=10)
     if proc.returncode != 0:
@@ -215,15 +243,15 @@ def project_containers() -> dict[str, dict[str, str]]:
     return out
 
 
-def port_listeners() -> dict[int, tuple[str, str]] | None:
-    """lsof 探测宿主机 TCP LISTEN：port -> (命令名, pid)；lsof 不可用返回 None。"""
+def port_listeners() -> dict[int, list[tuple[str, str, str]]] | None:
+    """lsof 探测宿主机 TCP LISTEN：port -> [(绑定 IP, 命令名, pid), ...]；lsof 不可用返回 None。"""
     try:
         proc = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], timeout=10)
     except DevError:
         return None
     if proc.returncode not in (0, 1):
         return None
-    listeners: dict[int, tuple[str, str]] = {}
+    listeners: dict[int, list[tuple[str, str, str]]] = {}
     pid = cmd = ""
     for line in proc.stdout.splitlines():
         if line.startswith("p"):
@@ -231,9 +259,18 @@ def port_listeners() -> dict[int, tuple[str, str]] | None:
         elif line.startswith("c"):
             cmd = line[1:]
         elif line.startswith("n") and cmd:
-            m = re.search(r":(\d+)(?:\s|$)", line[1:])
-            if m:
-                listeners.setdefault(int(m.group(1)), (cmd, pid))
+            addr = line[1:].strip()
+            if addr.startswith("[") and "]:" in addr:
+                bind_ip, _, port_s = addr[1:].partition("]:")
+            else:
+                bind_ip, sep, port_s = addr.rpartition(":")
+                if not sep:
+                    continue
+            if port_s.isdigit():
+                entry = (bind_ip, cmd, pid)
+                items = listeners.setdefault(int(port_s), [])
+                if entry not in items:
+                    items.append(entry)
     return listeners
 
 
@@ -294,7 +331,7 @@ def mysql_auth_ok(container_name: str, password: str) -> bool | None:
     绝不可用 mysqladmin ping 验密：错误密码它也返回退出码 0。
     密码只经 MYSQL_PWD 环境传递，不进 argv。
     """
-    env = dict(os.environ)
+    env = _subprocess_env()
     env["MYSQL_PWD"] = password
     argv = [
         "docker",

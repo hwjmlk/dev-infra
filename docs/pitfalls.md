@@ -8,6 +8,14 @@
 - 所有镜像钉到**稳定分支的当前 patch**（LTS / 长期维护线 / stable），不追大版本与刚发布的新分支；
   具体版本以 `compose.yaml` 为准；预检/`doctor` 会对 `latest` 或无 tag 镜像给出 WARN。
 
+## Docker Compose 环境
+
+- 要求 `docker compose version` >= 2.24.0（兼容 2.x 与 5.x）。Homebrew 单独安装的 `docker` CLI 默认不带 Compose 插件；
+  若本机用 Kiri 作为 Docker daemon，可运行 `kiri setup --use`，或创建软链接接入 Kiri 自带插件：
+  `mkdir -p ~/.docker/cli-plugins && ln -sf /Applications/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose ~/.docker/cli-plugins/docker-compose`。
+- `./dev` 的所有内部 compose 命令都显式传 `-p <项目名>` 并剥离环境变量 `COMPOSE_PROJECT_NAME`（包括 `./dev compose -- ...`），
+  防止 shell 或 `.env` 里残留的 `COMPOSE_PROJECT_NAME` 把 `down -v` 指到别的项目而误删容器与数据卷。
+
 ## RocketMQ
 
 - namesrv 的 `command` 用官方关键字 `nameserver`；broker 由于需要先从模板生成 `broker.conf`，不能简单
@@ -85,11 +93,25 @@
   （9000 留给 Portainer）。`.env` 中变量名保持 `RUSTFS_ROOT_USER`/`RUSTFS_ROOT_PASSWORD` 兼容
   既有配置，compose 内映射为镜像已支持的 `RUSTFS_ACCESS_KEY`/`RUSTFS_SECRET_KEY`。
 
+## Web 服务器（Nginx / Caddy）
+
+- `nginx`（`1.30.9`）与 `caddy`（`2.11.9`）是同一角色的二选一实现，互斥槽位 `web` 定义在 `spec.toml`；
+  两者的 profile 分组名分别为 `nginx` 与 `caddy`（`web` 是槽位名不是 profile 名，`./dev up nginx` 或 `./dev up caddy` 启动）。
+  同时启用或运行会被 `./dev up` 以槽位冲突拒绝。两者默认都映射宿主机 `8080`（`NGINX_PORT`/`CADDY_PORT`），
+  切换时先 `./dev down nginx` 再 `./dev up caddy`（反向同理），访问地址保持不变。
+- Caddy 配置在 `config/caddy/Caddyfile`（bind mount 到 `/etc/caddy/Caddyfile`），静态根 `/srv` 对应
+  `config/caddy/html`。站点地址写 `:80` 只提供 HTTP，不触发自动 HTTPS（避免本地自签证书告警）；
+  `admin off` 关闭容器内 2019 管理端口，改配置后执行 `./dev restart caddy` 重新加载。
+- 官方 `caddy:2.11.9` 镜像未声明 `VOLUME`，不会产生匿名卷；`/data`、`/config` 分别挂命名卷
+  `caddy-data`、`caddy-config`，保留以后启用 HTTPS 时的证书与状态。镜像为 Alpine，健康检查用自带的
+  `wget` 请求 `http://127.0.0.1:80/` 做 HTTP 探活。
+- 反向代理到宿主机服务与 nginx 一样使用 `host.docker.internal`（不是 `localhost`）。
+
 ## 健康检查与日志
 
 - MySQL 用 `mysqladmin ping`（密码走 `MYSQL_PWD`）；mongo-express 用 `/status`；Kafka 用内部
   listener `localhost:29092`；nacos / rocketmq-namesrv / broker / seata / nginx 采用 TCP 端口探活，
-  只说明端口已监听，不代表业务完全就绪，需要强就绪保证时结合日志与业务探活。
+  caddy 用 `wget` HTTP 探活 `/`；这些只说明服务已监听，不代表业务完全就绪，需要强就绪保证时结合日志与业务探活。
 - 所有服务统一 `json-file` 日志轮转：单文件 10m、最多 3 个，避免日志无限增长。
 
 ## 可观测与其它
@@ -98,5 +120,5 @@
   `host.docker.internal:8080`，并确认应用开启
   `management.endpoints.web.exposure.include=prometheus`。
 - 端口被占用时优先在 `.env` 覆盖对应 `*_PORT`（RocketMQ broker 的 10911/10909/10912 固定除外，见上）。
-- 全套服务 `mem_limit` 合计约 18.75g，远大于常见 Docker VM 内存预算（8 GiB VM 预算约
+- 全套服务 `mem_limit` 合计约 19g，远大于常见 Docker VM 内存预算（8 GiB VM 预算约
   7.05g），不要试图一次全起；按 profile/服务分组启动。

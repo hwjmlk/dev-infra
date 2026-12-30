@@ -36,7 +36,13 @@
 ## compose.yaml / compose config 数据细节
 
 - **端口字符串不能 `rsplit(":", 2)`**：`${BIND_ADDR:-127.0.0.1}:${MYSQL_PORT:-3306}:3306` 里的 `:-` 本身带冒号。
-  用正则 `\$\{([A-Za-z_][A-Za-z0-9_]*):-\d+\}:(\d+)` 直接匹配 `端口变量` 与 `容器端口` 段。
+  用正则 `(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*):-\d+\}:(\d+)` 直接匹配 `端口变量` 与 `容器端口` 段；`(?<!\$)` 负向后行用于
+  跳过 `$${VAR}` 这种 Compose 转义字面量（同理 `_VAR_REF_RE` 与 `envfile._DEFAULT_REF_RE` 也要加）。
+- **预检硬前置失败必须短路，不带着空数据继续跑下游规则**：Compose 插件不可用、版本低于 2.24.0、daemon 不可达、
+  `compose config` / `config --environment` 解析失败时，`run_checks` 直接返回该根因 FAIL。否则 `defaults={}` / `values={}`
+  会让下游连锁报出“.env 存在未识别变量”“密钥缺失”等假问题，掩盖真正原因。缺 Compose 时提示文案走 `docker.compose_missing_hint()`。
+- **密钥脱敏集中在 CLI 输出边界**：`cli._print_issues` 与 `main` 的 `DevError`/`UsageError` 处理统一用 `_known_secret_values()`
+  收集 `.env` 与进程环境的密钥并调 `docker.redact`，这样任何分支的报错文案都不会漏脱敏；注意 `passthrough()` 是原样流式输出，不走这条边界。
 - **`config --format json` 的数字字段常是字符串**：`mem_limit` 形如 `"1073741824"`，`published` 是 `"13306"`。
   用 `int(...)` 转换（并处理缺省/非数字区间串），不要假设是 int 直接比较。
 - **镜像 `VOLUME` 覆盖必须同时算 `tmpfs`**：compose 的 `tmpfs:` 在 JSON 中是服务顶层独立字段，不在 `volumes` 数组里。
@@ -53,8 +59,17 @@
 - **不要给子进程注入派生端口环境变量**：以前把 `NACOS_GRPC_PORT = NACOS_PORT + 1000` 注入 `docker compose`
   子进程 env，一旦 `config` 与 `up` 某处注入不一致，Compose 算出的 `config-hash` 就会假漂移。现在派生逻辑已删，
   只在 doctor 里 WARN 提醒用户在 `.env` 显式写 `NACOS_GRPC_PORT`；容器重建与否交给 Compose 原生 config-hash。
-- **项目名以 `compose.yaml` 顶层 `name:` 为准**：`.env` 或进程环境里设 `COMPOSE_PROJECT_NAME` 会改项目前缀和
-  数据卷名，预检作为 FAIL 拦截（doctor 为 WARN）。
+- **项目名由命令行 `-p` 硬锁定，不依赖 `COMPOSE_PROJECT_NAME` 约束**：`compose_base()` 固定带 `-p project_name()`，
+  `run()` / `passthrough()` 的子进程环境统一经 `_subprocess_env()` 剥离 `COMPOSE_PROJECT_NAME`，`_cmd_compose` 也显式带 `-p`。
+  Compose 中 `-p` 优先级高于环境变量与 `.env` 里的 `COMPOSE_PROJECT_NAME`（冒烟脚本已用 `.env` + 环境变量同时注入实测验证）。
+  因此 `check_hosts` 对该变量只给 WARN 提醒删除，不再作为 FAIL 阻断；历史教训：仅靠预检拦 `up` 根本拦不住不带预检的 `down -v`。
+- **“活跃容器”统一用 `preflight.ACTIVE_STATES`（`running`/`restarting`/`paused`）**：只认 `state == "running"` 会漏掉
+  正在重启或已暂停但仍占端口/内存的容器，导致槽位冲突、反向依赖保护和 doctor 端口检查误判放行。`_cmd_restart` 不带目标
+  时也用它筛出要重启的服务（原生 `docker compose restart` 不带参数会把已停掉的 core 服务重新拉起）。
+
+- 端口冲突判断除查 `published_ports` 外，还结合 `lsof -Fpcn` 的绑定 IP（`external_busy_ports` 用 `_listener_covers_bind`
+  判断与目标 `BIND_ADDR` 是否重叠，非回环网卡上的监听不误伤 `127.0.0.1`），并对候选端口做 TCP 连接探测（`port_connectable`）
+  兜底 lsof 因权限漏报进程的情况；候选连接探测集合在 `run_checks` 算好作为纯参数传给 `external_busy_ports`，保持纯函数可测。
 
 ## `.env` 写入与密钥
 
@@ -67,8 +82,20 @@
 - 写入值用 `format_env_value` 双引号包裹并转义 `\`、`"`、`$`、换行，防止 dotenv 把密钥里的 `$xxx` 当成变量二次展开。
 - 密钥生成后循环自检 `weak_secret_reason`（排除 `change-me` 占位、常见默认口令、弱词片段；Nacos token 额外验证
   合法 Base64 且解码 ≥32 字节；Mongo 密码限制 URL-safe 字符）。
+- `init_env` 判断“是否占位符需要重新生成”只用 `is_placeholder_secret`（精确匹配 `spec.example_value` 或 `change-me` 前缀等），
+  不要退回 `"changeme" in low` 子串匹配——否则用户自设密码恰好含该子串会被 `--force` 悄悄轮换。`weak_secret_reason` 里的
+  `WEAK_WORDS` 词典是 doctor 给用户的弱口令提醒，与 `init_env` 是否改写文件是两件事。密钥去重对“保留未改动的密钥”同样生效。
 - `compose.yaml` 密码统一 `${VAR:-}` 而非 `${VAR:?}`，确保缺 `.env` 时 `down`/`ps`/`config` 仍可用；
   必填拦截放在预检里，所需密钥集合 = 服务原始配置引用的 `${VAR}` ∩ `spec.toml` `[secrets]` 键。
+
+## Shell 与 macOS Bash 3.2 兼容
+
+- macOS 自带 `/bin/bash` 是 **3.2**，即使设了 UTF-8 locale，双引号字符串里 `$VAR` 后紧跟中文全角字符（如 `）`）也会把全角字符的
+  字节并入变量名，在 `set -u` 下直接报 `unbound variable`。shell 脚本里凡是后面可能跟非 ASCII 字符的变量一律写 `${VAR}`。
+- **EXIT trap 不能只靠 `$?` 透传失败码**：实测 Bash 3.2 在 `set -euo pipefail` 下因 `set -u` 展开错误退出并进入 EXIT trap 时，
+  trap 里的 `$?` 已经是 `0`，会造成“中途崩掉却返回 0”的假绿。正确写法：脚本开头 `done_ok=0`，trap 内若 `done_ok != 1` 强制
+  `rc=1`，只有全部断言跑完才置 `done_ok=1`。
+- 冒烟脚本涉及挂载 `config/...` 的服务（如 caddy/nginx），复制仓库到临时目录时必须 `cp -R config`，不能假设只挂 `.env`。
 
 ## 测试策略
 

@@ -27,7 +27,7 @@ SPEC_PATH = ROOT / "spec.toml"
 
 _LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 _URL_SAFE_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
-_DEFAULT_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
+_DEFAULT_REF_RE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
 _UNESCAPE = {"n": "\n", "r": "\r", "t": "\t", "$": "$", '"': '"', "\\": "\\"}
 
 WEAK_WORDS = frozenset({"123456", "password", "admin", "root", "secret", "changeme"})
@@ -159,9 +159,17 @@ def load_spec(path: Path | None = None) -> Spec:
     return Spec(secrets=secrets_map, slots=slots_map)
 
 
+def is_placeholder_secret(value: str, spec: SecretSpec | None = None) -> bool:
+    """只把模板占位值（或 change-me 前缀）视为占位符，不误伤恰好含 changeme 子串的自设强密码。"""
+    low = value.lower()
+    if spec is not None and low == spec.example_value.lower():
+        return True
+    return low.startswith("change-me") or low.startswith("changeme-") or low == "changeme"
+
+
 def weak_secret_reason(value: str, spec: SecretSpec) -> str | None:
     low = value.lower()
-    if "change-me" in low or "changeme" in low:
+    if is_placeholder_secret(value, spec):
         return "仍是模板占位符"
     if low in KNOWN_DEFAULTS:
         return f"是公知默认值 {value!r}"
@@ -334,7 +342,7 @@ def write_atomic(path: Path, content: str, mode: int) -> None:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
-        os.replace(tmp, path)  # inode 未变，fchmod 的 0600/0644 权限随替换直接生效
+        os.replace(tmp, path)  # 原子替换目录项（inode 变为新临时文件），0600/0644 权限随之生效
     except OSError as exc:
         try:
             os.unlink(tmp)
@@ -368,15 +376,14 @@ def init_env(
     generated, kept, rotated = [], [], []
     for name, s in spec.secrets.items():
         old = existing.get(name, "")
-        # --force 保留用户已有密钥；但仍是 change-me 模板占位符的值必定会被预检拦截，直接重新生成
-        is_placeholder = "change-me" in old.lower() or "changeme" in old.lower()
-        if old and not rotate and not is_placeholder:
+        # --force 保留用户已有密钥；但仍是模板占位符的值必定会被预检拦截，直接重新生成
+        if old and not rotate and not is_placeholder_secret(old, s):
             kept.append(name)
         else:
             updated[name] = format_env_value(generate_secret(s))
             (rotated if old else generated).append(name)
 
-    # 原位替换已有键、去除重复行、保留注释与空行
+    # 原位替换已有键、去除密钥重复行（含保留未改动的密钥）、保留注释与非密钥变量行
     out_lines: list[str] = []
     seen: set[str] = set()
     for raw in raw_before.splitlines():
@@ -386,6 +393,10 @@ def init_env(
                 out_lines.append(f"{key}={updated[key]}")
                 seen.add(key)
             continue
+        if key in spec.secrets:
+            if key in seen:
+                continue
+            seen.add(key)
         out_lines.append(raw)
     for key, val in updated.items():
         if key not in seen:

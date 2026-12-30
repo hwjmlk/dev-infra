@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -23,56 +26,43 @@ jobs:
           docker compose --profile '*' config -q
           ./dev init --example
           git diff --exit-code .env.example
+      - name: Shell syntax check
+        run: bash -n scripts/smoke.sh
       - name: Lint
-        run: uvx ruff check devinfra tests
+        run: uvx --from ruff==0.17.8 ruff check devinfra tests
       - name: Format check
-        run: uvx ruff format --check devinfra tests
+        run: uvx --from ruff==0.17.8 ruff format --check devinfra tests
       - name: Type check (basedpyright)
-        run: uvx basedpyright
+        run: uvx --from basedpyright==1.40.3 basedpyright
       - name: Tests
         run: python -m unittest discover -s tests -v
 
   smoke:
-    # 真实容器冒烟：隔离脚本 + 跨依赖拉起 + 反向依赖保护 + exec 退出码透传。
+    # 真实容器冒烟：直接复用 ./scripts/smoke.sh（脚本内部使用随机端口与独立临时目录/项目名隔离）。
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      # 避开 GitHub runner 上可能预装/运行的 MySQL(3306)/Mongo(27017) 默认端口服务
-      MYSQL_PORT: "13306"
-      MONGO_PORT: "27018"
-      MONGO_EXPRESS_PORT: "18081"
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
-      - name: Isolated end-to-end smoke (init/up/exec/down/exit code)
+      - name: Validate service configs (nginx / caddy / prometheus)
+        run: |
+          set -euo pipefail
+          imgs=$(docker compose --profile '*' config --images)
+          nginx_img=$(echo "$imgs" | awk '/^nginx:/{print; exit}')
+          caddy_img=$(echo "$imgs" | awk '/^caddy:/{print; exit}')
+          prom_img=$(echo "$imgs" | awk '/^prom\/prometheus:/{print; exit}')
+          docker run --rm \
+            -v "$PWD/config/nginx/conf.d:/etc/nginx/conf.d:ro" \
+            -v "$PWD/config/nginx/html:/usr/share/nginx/html:ro" \
+            "$nginx_img" nginx -t
+          docker run --rm \
+            -v "$PWD/config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            "$caddy_img" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            "$prom_img" check config /etc/prometheus/prometheus.yml
+      - name: Isolated end-to-end smoke
         run: ./scripts/smoke.sh
-      - name: Init env and preflight dry-run
-        run: |
-          ./dev init
-          ./dev doctor
-          ./dev up mysql --dry-run
-      - name: Smoke db pair (Compose native depends_on auto-starts mongodb)
-        run: |
-          ./dev up mongo-express --wait-timeout 240
-          ./dev ps
-          # mongo-express 运行中直接 down 其依赖 mongodb 必须被反向依赖保护拦截
-          if ./dev down mongodb; then
-            echo "expected reverse-dependency protection to reject"
-            exit 1
-          fi
-          ./dev exec mongo-express -- node -e 'console.log("exec ok")'
-          # 验证 exec 非零退出码原样透传
-          rc=0
-          ./dev exec mongo-express -- node -e 'process.exit(42)' || rc=$?
-          test "$rc" -eq 42
-      - name: Down mongo services
-        run: |
-          ./dev down mongo-express
-          ./dev down mongodb
-          ./dev down
-      - name: Cleanup all containers and volumes
-        if: always()
-        run: docker compose --profile '*' down -v --remove-orphans

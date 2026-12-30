@@ -1,62 +1,114 @@
 #!/usr/bin/env bash
-# 真实 Docker 冒烟脚本：在隔离临时目录（独立项目名）中验证 init → up → exec → down，不影响本机已有栈。
+# 真实 Docker 冒烟测试：全程在临时目录与独立项目名（dev-infra-smoke）中执行，不触碰本机其它栈。
+# 覆盖：init/权限拦截、doctor、redis 启动与 exec 退出码、caddy 启动与 nginx 互斥拦截、
+#       COMPOSE_PROJECT_NAME 跨项目隔离保护、mongo-express 依赖拉起与反向依赖保护。
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dev-infra-smoke.XXXXXX")"
+PROJECT="dev-infra-smoke"
+OTHER_PROJECT="dev-infra-smoke-other"
+# Bash 3.2（macOS 自带）在 set -u 展开失败进入 EXIT trap 时会把 $? 变成 0；
+# 因此只有全部断言真正执行完（done_ok=1）才允许以 0 退出，杜绝“异常中断却返回 0”的假绿。
+done_ok=0
 
 cleanup() {
-  if [ -f "$WORK/.env" ]; then
-    (cd "$WORK" && ./dev down >/dev/null 2>&1 || true)
+  if [ -f "${WORK}/compose.yaml" ]; then
+    docker compose -p "${PROJECT}" -f "${WORK}/compose.yaml" --project-directory "${WORK}" \
+      --profile '*' down -v --remove-orphans >/dev/null 2>&1 || true
+    docker compose -p "${OTHER_PROJECT}" -f "${WORK}/compose.yaml" --project-directory "${WORK}" \
+      --profile '*' down -v --remove-orphans >/dev/null 2>&1 || true
   fi
-  # 兜底按冒烟专用项目名清理卷与网络
-  docker compose -p dev-infra-smoke -f "$WORK/compose.yaml" --project-directory "$WORK" \
-    --profile '*' down -v --remove-orphans >/dev/null 2>&1 || true
-  rm -rf "$WORK"
+  rm -rf "${WORK}" || true
 }
-trap cleanup EXIT
+trap 'rc=$?; if [ "${done_ok}" -ne 1 ]; then rc=1; fi; cleanup; exit "${rc}"' EXIT
 
-mkdir -p "$WORK/devinfra"
-cp "$REPO_ROOT/dev" "$REPO_ROOT/compose.yaml" "$REPO_ROOT/spec.toml" "$WORK/"
-cp "$REPO_ROOT/devinfra/"*.py "$WORK/devinfra/"
-# 使用独立项目名，绝不触碰本机 dev-infra 真实容器与卷
-sed -i.bak 's/^name: dev-infra$/name: dev-infra-smoke/' "$WORK/compose.yaml" && rm -f "$WORK/compose.yaml.bak"
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
 
-# 挑选一个空闲高端口避开宿主 6379
-FREE_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+P_REDIS="$(free_port)"
+P_CADDY="$(free_port)"
+P_MONGO="$(free_port)"
+P_MONGO_EXPRESS="$(free_port)"
 
-cd "$WORK"
+mkdir -p "${WORK}/devinfra" "${WORK}/other/devinfra"
+cp "${REPO_ROOT}/dev" "${REPO_ROOT}/compose.yaml" "${REPO_ROOT}/spec.toml" "${WORK}/"
+cp "${REPO_ROOT}/devinfra/"*.py "${WORK}/devinfra/"
+cp -R "${REPO_ROOT}/config" "${WORK}/config"
+# 第二个隔离项目副本，用于验证环境变量/.env 中的 COMPOSE_PROJECT_NAME 不会串改本项目
+cp "${REPO_ROOT}/dev" "${REPO_ROOT}/compose.yaml" "${REPO_ROOT}/spec.toml" "${WORK}/other/"
+cp "${REPO_ROOT}/devinfra/"*.py "${WORK}/other/devinfra/"
+
+sed -i.bak "s/^name: dev-infra$/name: ${PROJECT}/" "${WORK}/compose.yaml" && rm -f "${WORK}/compose.yaml.bak"
+sed -i.bak "s/^name: dev-infra$/name: ${OTHER_PROJECT}/" "${WORK}/other/compose.yaml" && rm -f "${WORK}/other/compose.yaml.bak"
+
+cd "${WORK}"
 ./dev init
 ./dev init --example
+{
+  echo "REDIS_PORT=${P_REDIS}"
+  echo "CADDY_PORT=${P_CADDY}"
+  echo "MONGO_PORT=${P_MONGO}"
+  echo "MONGO_EXPRESS_PORT=${P_MONGO_EXPRESS}"
+} >> .env
 
-# 负向验证：.env 权限 0644 必须被预检拦截，且报错原因确实是权限问题（防止其它原因造成“假通过”）
-chmod 644 "$WORK/.env"
-if ./dev up redis --dry-run 2>"$WORK/perm_err.log" >/dev/null; then
+# 负向验证：.env 权限 0644 必须被预检拦截，且原因确实是权限问题
+chmod 644 .env
+if ./dev up redis --dry-run 2>perm_err.log >/dev/null; then
   echo "❌ .env 权限过宽未被拦截"
   exit 1
 fi
-grep -q "权限" "$WORK/perm_err.log" || { cat "$WORK/perm_err.log"; exit 1; }
-rm -f "$WORK/perm_err.log"
-chmod 600 "$WORK/.env"
+grep -q "权限" perm_err.log || { cat perm_err.log; exit 1; }
+rm -f perm_err.log
+chmod 600 .env
 ./dev doctor
 
-echo "REDIS_PORT=$FREE_PORT" >> .env
-
-echo "==> 启动 redis（端口 $FREE_PORT）"
+echo "==> 启动 redis（端口 ${P_REDIS}）"
 ./dev up redis --wait-timeout 180
 ./dev ps
-
-echo "==> exec 透传与退出码"
 ./dev exec redis -- sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping | grep -q PONG'
-if ./dev exec redis -- sh -c 'exit 42'; then
-  echo "❌ exec 非零退出码未透传"
-  exit 1
-else
-  rc=$?
-  [ "$rc" -eq 42 ] || { echo "❌ 期望退出码 42，实际 $rc"; exit 1; }
-fi
-
+rc=0
+./dev exec redis -- sh -c 'exit 42' || rc=$?
+[ "${rc}" -eq 42 ] || { echo "❌ exec 期望退出码 42，实际 ${rc}"; exit 1; }
 ./dev logs redis --tail 5 >/dev/null
-./dev down redis
 
+echo "==> 启动 caddy（端口 ${P_CADDY}）并验证 nginx 互斥槽位"
+./dev up caddy --wait-timeout 180
+curl -fsS "http://127.0.0.1:${P_CADDY}/" | grep -q "dev-infra caddy"
+./dev exec caddy -- caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+if ./dev up nginx --dry-run >caddy_mutex.log 2>&1; then
+  echo "❌ caddy 运行时启动 nginx 未被互斥槽位拦截"
+  cat caddy_mutex.log
+  exit 1
+fi
+grep -q "互斥" caddy_mutex.log || { cat caddy_mutex.log; exit 1; }
+rm -f caddy_mutex.log
+
+echo "==> 验证 COMPOSE_PROJECT_NAME 不会跨项目执行 down"
+printf 'COMPOSE_PROJECT_NAME=%s\n' "${PROJECT}" > "${WORK}/other/.env"
+chmod 600 "${WORK}/other/.env"
+(cd "${WORK}/other" && COMPOSE_PROJECT_NAME="${PROJECT}" ./dev down)
+n_alive="$(docker ps --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Names}}' \
+  | grep -cE "^${PROJECT}-(redis|caddy)-" || true)"
+[ "${n_alive}" -eq 2 ] || { echo "❌ COMPOSE_PROJECT_NAME 环境覆盖影响到了其它项目容器"; exit 1; }
+
+echo "==> 启动 mongo-express（自动带起 mongodb）并验证反向依赖保护"
+./dev up mongo-express --wait-timeout 240
+if ./dev down mongodb >mongo_dep.log 2>&1; then
+  echo "❌ 反向依赖保护未拦截 down mongodb"
+  exit 1
+fi
+grep -q "依赖" mongo_dep.log || { cat mongo_dep.log; exit 1; }
+rm -f mongo_dep.log
+./dev exec mongo-express -- node -e 'console.log("exec ok")'
+rc=0
+./dev exec mongo-express -- node -e 'process.exit(42)' || rc=$?
+[ "${rc}" -eq 42 ] || { echo "❌ mongo-express exec 期望退出码 42，实际 ${rc}"; exit 1; }
+
+./dev down mongo-express
+./dev down mongodb
+./dev down
+
+done_ok=1
 echo "✅ 冒烟测试全部通过"

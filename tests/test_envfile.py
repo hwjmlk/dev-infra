@@ -43,6 +43,20 @@ class SecretRuleTest(unittest.TestCase):
         self.assertIsNotNone(weak_secret_reason("abc123+/=def456ghi", s))
         self.assertIsNone(weak_secret_reason("abc123._~-def456ghi", s))
 
+    def test_init_does_not_rotate_password_with_changeme_substring(self) -> None:
+        s = SecretSpec(name="X_PASSWORD", min_length=16)
+        # 不是占位符前缀/精确值，init_env 不应在 --force 时擅自轮换用户密码
+        custom = "MyCustomChangemeLikePhrase9zK2mQ7v"
+        self.assertFalse(envfile.is_placeholder_secret(custom, s))
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text(f"MYSQL_ROOT_PASSWORD={custom}\n", encoding="utf-8")
+            with patch.object(envfile, "DOTENV_PATH", env_path):
+                _, kept, rotated = envfile.init_env(load_spec(), force=True)
+            self.assertIn("MYSQL_ROOT_PASSWORD", kept)
+            self.assertNotIn("MYSQL_ROOT_PASSWORD", rotated)
+            self.assertIn(custom, env_path.read_text(encoding="utf-8"))
+
 
 class EnvFileTest(unittest.TestCase):
     def test_parse_dotenv_handles_quotes_and_inline_comments(self) -> None:
@@ -113,6 +127,27 @@ class EnvFileTest(unittest.TestCase):
             self.assertIn("REDIS_PASSWORD=k9F2mQ7vL4xR8pT1", text)
             self.assertNotIn("change-me-mysql-root-password", text)
             self.assertIn("POSTGRES_PASSWORD", generated)
+
+    def test_force_dedups_kept_secret_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text(
+                "MYSQL_ROOT_PASSWORD=keep-me-existing-secret\n"
+                "MYSQL_ROOT_PASSWORD=keep-me-existing-secret\n",
+                encoding="utf-8",
+            )
+            with patch.object(envfile, "DOTENV_PATH", env_path):
+                envfile.init_env(load_spec(), force=True)
+            lines = [
+                ln
+                for ln in env_path.read_text(encoding="utf-8").splitlines()
+                if ln.startswith("MYSQL_ROOT_PASSWORD=")
+            ]
+            self.assertEqual(lines, ["MYSQL_ROOT_PASSWORD=keep-me-existing-secret"])
+
+    def test_default_ref_regex_ignores_escaped_double_dollar(self) -> None:
+        found = envfile._DEFAULT_REF_RE.findall("A=$${ESCAPED:-no} B=${REAL:-yes}")
+        self.assertEqual(found, [("REAL", "yes")])
 
     def test_render_example_lists_all_secrets_and_ports(self) -> None:
         spec = load_spec()

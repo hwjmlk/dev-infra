@@ -51,3 +51,7 @@ desc = "RustFS root 密码"
 [slots.s3]
 members = ["minio", "rustfs"]
 label = "对象存储（S3 兼容）"
+
+[slots.web]
+members = ["nginx", "caddy"]
+label = "Web 服务器"

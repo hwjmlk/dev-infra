@@ -171,5 +171,129 @@
         "protocol": "tcp"
       }
     ]
+  },
+  "caddy": {
+    "profiles": [
+      "caddy"
+    ],
+    "command": null,
+    "entrypoint": null,
+    "environment": {
+      "TZ": "Asia/Shanghai"
+    },
+    "image": "caddy:2.11.9",
+    "logging": {
+      "driver": "json-file",
+      "options": {
+        "max-file": "3",
+        "max-size": "10m"
+      }
+    },
+    "mem_limit": "268435456",
+    "networks": {
+      "default": null
+    },
+    "volumes": [
+      {
+        "type": "bind",
+        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/caddy/Caddyfile",
+        "target": "/etc/caddy/Caddyfile",
+        "read_only": true,
+        "bind": {}
+      },
+      {
+        "type": "bind",
+        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/caddy/html",
+        "target": "/srv",
+        "read_only": true,
+        "bind": {}
+      },
+      {
+        "type": "volume",
+        "source": "caddy-data",
+        "target": "/data",
+        "volume": {}
+      },
+      {
+        "type": "volume",
+        "source": "caddy-config",
+        "target": "/config",
+        "volume": {}
+      }
+    ],
+    "healthcheck": {
+      "test": [
+        "CMD-SHELL",
+        "wget -q -O /dev/null http://127.0.0.1:80/ || exit 1"
+      ],
+      "timeout": "5s",
+      "interval": "30s",
+      "retries": 3
+    },
+    "ports": [
+      {
+        "mode": "ingress",
+        "host_ip": "127.0.0.1",
+        "target": 80,
+        "published": "8080",
+        "protocol": "tcp"
+      }
+    ]
+  },
+  "nginx": {
+    "profiles": [
+      "nginx"
+    ],
+    "command": null,
+    "entrypoint": null,
+    "environment": {
+      "TZ": "Asia/Shanghai"
+    },
+    "image": "nginx:1.30.9",
+    "logging": {
+      "driver": "json-file",
+      "options": {
+        "max-file": "3",
+        "max-size": "10m"
+      }
+    },
+    "mem_limit": "268435456",
+    "networks": {
+      "default": null
+    },
+    "volumes": [
+      {
+        "type": "bind",
+        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/nginx/conf.d",
+        "target": "/etc/nginx/conf.d",
+        "read_only": true,
+        "bind": {}
+      },
+      {
+        "type": "bind",
+        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/nginx/html",
+        "target": "/usr/share/nginx/html",
+        "read_only": true,
+        "bind": {}
+      }
+    ],
+    "healthcheck": {
+      "test": [
+        "CMD-SHELL",
+        "bash -c '</dev/tcp/localhost/80' || exit 1"
+      ],
+      "timeout": "5s",
+      "interval": "30s",
+      "retries": 3
+    },
+    "ports": [
+      {
+        "mode": "ingress",
+        "host_ip": "127.0.0.1",
+        "target": 80,
+        "published": "8080",
+        "protocol": "tcp"
+      }
+    ]
   }
 }

@@ -1,0 +1,36 @@
+# Caddy 站点配置（bind mount 自 config/caddy/Caddyfile，改完执行 ./dev restart caddy）
+# 容器内监听 80，宿主机端口由 compose.yaml 的 CADDY_PORT 控制（默认 8080，与 nginx 互斥）。
+# 站点地址使用 :80 表示纯 HTTP，不启用自动 HTTPS，避免本地环境出现证书告警。
+{
+	admin off
+}
+
+:80 {
+	encode zstd gzip
+
+	# 默认托管静态文件：根目录对应 ./config/caddy/html；SPA 路由回退到 index.html
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+
+	# 示例：反向代理到宿主机上的服务（容器访问宿主机用 host.docker.internal，不是 localhost）
+	# handle /api/* {
+	# 	reverse_proxy host.docker.internal:8080
+	# }
+
+	# 示例：前端开发服务器代理（替换上面的静态文件 handle，二者不要同时启用）
+	# handle {
+	# 	reverse_proxy host.docker.internal:5173
+	# }
+
+	# 示例：常用安全与上传配置
+	# header {
+	# 	X-Frame-Options SAMEORIGIN
+	# 	X-Content-Type-Options nosniff
+	# }
+	# request_body {
+	# 	max_size 100MB
+	# }
+}

@@ -496,11 +496,11 @@ services:
       retries: 10
       start_period: 20s
 
-  # ---------- web ----------
+  # ---------- web（nginx 与 caddy 互斥二选一，profile 名与各自服务名一致）----------
   nginx:
     image: nginx:1.30.9
     logging: *common-logging
-    profiles: ["web"]
+    profiles: ["nginx"]
     ports:
       - "${BIND_ADDR:-127.0.0.1}:${NGINX_PORT:-8080}:80"
     environment:
@@ -511,6 +511,27 @@ services:
     mem_limit: 256m
     healthcheck:
       test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/80' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    # 与 nginx 二选一（互斥槽位 web 定义在 spec.toml）；默认同样映射 8080，切换后访问地址不变
+    image: caddy:2.11.9
+    logging: *common-logging
+    profiles: ["caddy"]
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${CADDY_PORT:-8080}:80"
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./config/caddy/html:/srv:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/ || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -590,6 +611,9 @@ volumes:
   minio-data:
   rustfs-data:
   rustfs-logs:
+  # web
+  caddy-data:
+  caddy-config:
   # tx
   seata-data:
   # admin
