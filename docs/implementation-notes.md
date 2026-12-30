@@ -112,7 +112,15 @@
 ## 测试策略
 
 - 规则全是吃普通 `dict` / 字符串的纯函数，单测直接传 dict 断言结果，**不需要也不许写内存 Fake 容器/Compose**。
-- 解析 compose 输出的测试用 `tests/fixtures/compose_services.json`（真实 `docker compose config --format json`
-  导出的切片），不要把 `mem_limit` 或 `depends_on` 改写成自己臆想的结构。
-- 端到端行为交给 `./scripts/smoke.sh` 和 CI 的真实 Docker：冒烟脚本复制文件到临时目录并把顶层项目名改成
-  `dev-infra-smoke`，避免碰到开发者本机正在跑的 `dev-infra` 容器和数据卷；结束用 trap 兜底清理容器与卷。
+- 解析 compose 输出的测试用 `tests/fixtures/compose_services.json`：由 `scripts/update_compose_fixture.py`
+  在独立临时目录复制 `compose.yaml` 与 `config/` 后，以最小环境白名单和固定假密钥执行 `docker compose config`
+  导出 5 服务最小语义投影，把 bind `source` 归一化为 `<ROOT>/...`（绝不读取根目录真实 `.env` 密钥）。
+  保持只投影 `image/ports/depends_on/mem_limit/profiles/tmpfs/volumes/environment` 并按稳定顺序排序，避免跨 Compose
+  小版本或临时目录路径产生假差异；`--check`（已纳入 `mise run fixture-check`）在 CI 校验同步。
+- 端到端行为交给 `./scripts/smoke.sh`（`mise run smoke`）和 CI 的真实 Docker：冒烟脚本复制文件到临时目录并把顶层项目名改为
+  `dev-infra-smoke-<随机 8 位 hex>`（另一对照项目加 `-other` 后缀），支持多终端并发且不影响本机正在跑的 `dev-infra`；
+  清理调用显式 `env -u COMPOSE_PROJECT_NAME docker compose ...`；结束用 trap 兜底清理容器与卷，并保留 `done_ok` 防 Bash 3.2 假绿。
+- 本地与 CI 共用 `mise.toml` `[tasks]`（`mise run check` 汇总除冒烟外的全部门禁）。工具版本不在仓库锁死：
+  shell/markdown 工具由 CI 执行 `mise use -g <tool>@latest`；`ruff`/`basedpyright` 用 `UV_EXCLUDE_NEWER='7 days'` + `uvx`
+  并显式 `--default-index https://pypi.org/simple`（本机阿里云 PyPI 镜像 simple 缺上传时间，会让 exclude-newer 过滤全部版本）。
+  Python 测试与脚本任务直接调 `python3`，避免 `uv run` 在无 `[project]` 的本仓库自动生成 `.venv` 与 `uv.lock`。

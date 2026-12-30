@@ -1,63 +1,48 @@
 {
-  "mysql": {
-    "command": [
-      "--character-set-server=utf8mb4",
-      "--collation-server=utf8mb4_general_ci",
-      "--explicit_defaults_for_timestamp=true",
-      "--lower_case_table_names=1"
-    ],
-    "entrypoint": null,
+  "caddy": {
+    "depends_on": {},
     "environment": {
-      "MYSQL_DATABASE": "",
-      "MYSQL_ROOT_PASSWORD": "dummy-test-secret-0000",
       "TZ": "Asia/Shanghai"
     },
-    "image": "mysql:8.4.13",
-    "logging": {
-      "driver": "json-file",
-      "options": {
-        "max-file": "3",
-        "max-size": "10m"
-      }
-    },
-    "mem_limit": "1073741824",
-    "networks": {
-      "default": null
-    },
-    "volumes": [
-      {
-        "type": "volume",
-        "source": "mysql-data",
-        "target": "/var/lib/mysql",
-        "volume": {}
-      }
-    ],
-    "healthcheck": {
-      "test": [
-        "CMD-SHELL",
-        "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent"
-      ],
-      "timeout": "3s",
-      "interval": "5s",
-      "retries": 20,
-      "start_period": "30s"
-    },
+    "image": "caddy:2.11.9",
+    "mem_limit": "268435456",
     "ports": [
       {
-        "mode": "ingress",
         "host_ip": "127.0.0.1",
-        "target": 3306,
-        "published": "3306",
-        "protocol": "tcp"
+        "protocol": "tcp",
+        "published": "8080",
+        "target": 80
+      }
+    ],
+    "profiles": [
+      "caddy"
+    ],
+    "tmpfs": [],
+    "volumes": [
+      {
+        "source": "<ROOT>/config/caddy/Caddyfile",
+        "target": "/etc/caddy/Caddyfile",
+        "type": "bind"
+      },
+      {
+        "source": "<ROOT>/config/caddy/html",
+        "target": "/srv",
+        "type": "bind"
+      },
+      {
+        "source": "caddy-config",
+        "target": "/config",
+        "type": "volume"
+      },
+      {
+        "source": "caddy-data",
+        "target": "/data",
+        "type": "volume"
       }
     ]
   },
   "kafka": {
-    "profiles": [
-      "mq"
-    ],
-    "command": null,
-    "entrypoint": null,
+    "depends_on": {},
     "environment": {
       "CLUSTER_ID": "5L6g3nShT-eMCtK--X86sw",
       "KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092",
@@ -76,223 +61,117 @@
       "TZ": "Asia/Shanghai"
     },
     "image": "apache/kafka:4.3.2",
-    "logging": {
-      "driver": "json-file",
-      "options": {
-        "max-file": "3",
-        "max-size": "10m"
-      }
-    },
     "mem_limit": "1610612736",
-    "networks": {
-      "default": null
-    },
+    "ports": [
+      {
+        "host_ip": "127.0.0.1",
+        "protocol": "tcp",
+        "published": "9092",
+        "target": 9092
+      }
+    ],
+    "profiles": [
+      "mq"
+    ],
     "tmpfs": [
       "/etc/kafka/secrets",
       "/mnt/shared/config"
     ],
     "volumes": [
       {
-        "type": "volume",
         "source": "kafka-data",
         "target": "/var/lib/kafka/data",
-        "volume": {}
-      }
-    ],
-    "healthcheck": {
-      "test": [
-        "CMD-SHELL",
-        "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list >/dev/null 2>&1"
-      ],
-      "timeout": "10s",
-      "interval": "15s",
-      "retries": 8,
-      "start_period": "40s"
-    },
-    "ports": [
-      {
-        "mode": "ingress",
-        "host_ip": "127.0.0.1",
-        "target": 9092,
-        "published": "9092",
-        "protocol": "tcp"
+        "type": "volume"
       }
     ]
   },
   "mongo-express": {
-    "profiles": [
-      "db"
-    ],
-    "command": null,
-    "entrypoint": null,
+    "depends_on": {
+      "mongodb": {
+        "condition": "service_healthy"
+      }
+    },
     "environment": {
       "ME_CONFIG_BASICAUTH": "true",
-      "ME_CONFIG_BASICAUTH_PASSWORD": "dummy-test-secret-0000",
+      "ME_CONFIG_BASICAUTH_PASSWORD": "FixtureDummy_744bfa370495d34fc8b9990ec5c9",
       "ME_CONFIG_BASICAUTH_USERNAME": "admin",
-      "ME_CONFIG_MONGODB_ADMINPASSWORD": "dummy-test-secret-0000",
+      "ME_CONFIG_MONGODB_ADMINPASSWORD": "FixtureDummy_744bfa370495d34fc8b9990ec5c9",
       "ME_CONFIG_MONGODB_ADMINUSERNAME": "root",
-      "ME_CONFIG_MONGODB_URL": "mongodb://root:dummy-test-secret-0000@mongodb:27017/",
+      "ME_CONFIG_MONGODB_URL": "mongodb://root:FixtureDummy_744bfa370495d34fc8b9990ec5c9@mongodb:27017/",
       "TZ": "Asia/Shanghai"
     },
     "image": "mongo-express:1.0.2",
-    "logging": {
-      "driver": "json-file",
-      "options": {
-        "max-file": "3",
-        "max-size": "10m"
-      }
-    },
     "mem_limit": "268435456",
-    "networks": {
-      "default": null
-    },
-    "depends_on": {
-      "mongodb": {
-        "condition": "service_healthy",
-        "required": true
-      }
-    },
-    "healthcheck": {
-      "test": [
-        "CMD-SHELL",
-        "wget -q -O /dev/null http://127.0.0.1:8081/status || exit 1"
-      ],
-      "timeout": "5s",
-      "interval": "15s",
-      "retries": 10,
-      "start_period": "30s"
-    },
     "ports": [
       {
-        "mode": "ingress",
         "host_ip": "127.0.0.1",
-        "target": 8081,
+        "protocol": "tcp",
         "published": "8081",
-        "protocol": "tcp"
+        "target": 8081
       }
-    ]
-  },
-  "caddy": {
-    "profiles": [
-      "caddy"
     ],
-    "command": null,
-    "entrypoint": null,
+    "profiles": [
+      "db"
+    ],
+    "tmpfs": [],
+    "volumes": []
+  },
+  "mysql": {
+    "depends_on": {},
     "environment": {
+      "MYSQL_DATABASE": "",
+      "MYSQL_ROOT_PASSWORD": "FixtureDummy_c638a5e678b30ba3120fb0417b29",
       "TZ": "Asia/Shanghai"
     },
-    "image": "caddy:2.11.9",
-    "logging": {
-      "driver": "json-file",
-      "options": {
-        "max-file": "3",
-        "max-size": "10m"
-      }
-    },
-    "mem_limit": "268435456",
-    "networks": {
-      "default": null
-    },
-    "volumes": [
-      {
-        "type": "bind",
-        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/caddy/Caddyfile",
-        "target": "/etc/caddy/Caddyfile",
-        "read_only": true,
-        "bind": {}
-      },
-      {
-        "type": "bind",
-        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/caddy/html",
-        "target": "/srv",
-        "read_only": true,
-        "bind": {}
-      },
-      {
-        "type": "volume",
-        "source": "caddy-data",
-        "target": "/data",
-        "volume": {}
-      },
-      {
-        "type": "volume",
-        "source": "caddy-config",
-        "target": "/config",
-        "volume": {}
-      }
-    ],
-    "healthcheck": {
-      "test": [
-        "CMD-SHELL",
-        "wget -q -O /dev/null http://127.0.0.1:80/ || exit 1"
-      ],
-      "timeout": "5s",
-      "interval": "30s",
-      "retries": 3
-    },
+    "image": "mysql:8.4.13",
+    "mem_limit": "1073741824",
     "ports": [
       {
-        "mode": "ingress",
         "host_ip": "127.0.0.1",
-        "target": 80,
-        "published": "8080",
-        "protocol": "tcp"
+        "protocol": "tcp",
+        "published": "3306",
+        "target": 3306
+      }
+    ],
+    "profiles": [],
+    "tmpfs": [],
+    "volumes": [
+      {
+        "source": "mysql-data",
+        "target": "/var/lib/mysql",
+        "type": "volume"
       }
     ]
   },
   "nginx": {
-    "profiles": [
-      "nginx"
-    ],
-    "command": null,
-    "entrypoint": null,
+    "depends_on": {},
     "environment": {
       "TZ": "Asia/Shanghai"
     },
     "image": "nginx:1.30.9",
-    "logging": {
-      "driver": "json-file",
-      "options": {
-        "max-file": "3",
-        "max-size": "10m"
-      }
-    },
     "mem_limit": "268435456",
-    "networks": {
-      "default": null
-    },
-    "volumes": [
-      {
-        "type": "bind",
-        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/nginx/conf.d",
-        "target": "/etc/nginx/conf.d",
-        "read_only": true,
-        "bind": {}
-      },
-      {
-        "type": "bind",
-        "source": "/var/folders/gv/k0yl0vt936b46wxbr54nt1840000gn/T/tmplwtivcjn/config/nginx/html",
-        "target": "/usr/share/nginx/html",
-        "read_only": true,
-        "bind": {}
-      }
-    ],
-    "healthcheck": {
-      "test": [
-        "CMD-SHELL",
-        "bash -c '</dev/tcp/localhost/80' || exit 1"
-      ],
-      "timeout": "5s",
-      "interval": "30s",
-      "retries": 3
-    },
     "ports": [
       {
-        "mode": "ingress",
         "host_ip": "127.0.0.1",
-        "target": 80,
+        "protocol": "tcp",
         "published": "8080",
-        "protocol": "tcp"
+        "target": 80
+      }
+    ],
+    "profiles": [
+      "nginx"
+    ],
+    "tmpfs": [],
+    "volumes": [
+      {
+        "source": "<ROOT>/config/nginx/conf.d",
+        "target": "/etc/nginx/conf.d",
+        "type": "bind"
+      },
+      {
+        "source": "<ROOT>/config/nginx/html",
+        "target": "/usr/share/nginx/html",
+        "type": "bind"
       }
     ]
   }

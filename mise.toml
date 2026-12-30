@@ -1,0 +1,17 @@
+# 本地与 CI 共用的唯一检查入口；按全局约定只写 [tasks]，工具版本不写入项目。
+# 本机环境常配置阿里云 PyPI 镜像，其 simple 索引缺少上传时间，会让 uv 的 UV_EXCLUDE_NEWER 把全部版本排除；
+# 因此 Python 工具任务显式走官方 PyPI 元数据索引，并固定 7 天发布冷静期（不锁具体工具小版本）。
+# Python 测试与脚本直接调用 python3：避免 uv run 在无 [project] 的本仓库自动创建 .venv / uv.lock。
+
+[tasks]
+lint = "UV_EXCLUDE_NEWER='7 days' uvx --default-index https://pypi.org/simple ruff check devinfra tests scripts/update_compose_fixture.py"
+format-check = "UV_EXCLUDE_NEWER='7 days' uvx --default-index https://pypi.org/simple ruff format --check devinfra tests scripts/update_compose_fixture.py"
+typecheck = "UV_EXCLUDE_NEWER='7 days' uvx --default-index https://pypi.org/simple basedpyright"
+test = "python3 -m unittest discover -s tests"
+shell-lint = "shellcheck scripts/smoke.sh"
+md-lint = "rumdl check README.md docs"
+example-check = "python3 ./dev init --example && git diff --exit-code .env.example"
+fixture-check = "python3 scripts/update_compose_fixture.py --check"
+compose-check = "docker compose --profile '*' config -q"
+smoke = "./scripts/smoke.sh"
+check = { depends = ["lint", "format-check", "typecheck", "test", "shell-lint", "md-lint", "example-check", "fixture-check", "compose-check"] }

@@ -138,25 +138,31 @@ devinfra/
   envfile.py      spec.toml 解析、密钥生成/强度规则、.env 保真编辑与原子写入
   preflight.py    预检与 doctor 纯函数规则 + 采集编排（只报 FAIL/WARN）
   cli.py          原生 argparse 子命令与生命周期透传
-scripts/smoke.sh  隔离环境下的真实 Docker 端到端冒烟测试
-tests/            单元测试（纯函数传 dict + 真实 compose JSON fixture + 临时文件与 subprocess 边界实测）
+scripts/smoke.sh  隔离环境下的真实 Docker 端到端冒烟测试（随机项目名，支持并发）
+scripts/update_compose_fixture.py  在临时目录隔离导出 5 服务 compose 测试切片（脱敏、路径归一化，支持 --check）
+mise.toml         本地与 CI 共用的检查任务表（仅 [tasks]，不锁工具版本）
+tests/            单元测试（纯函数传 dict + 可复现 compose JSON fixture + 临时文件与 subprocess 边界实测）
 docs/             中间件踩坑说明（pitfalls.md）与维护者实现笔记（implementation-notes.md）
 ```
 
 ## 开发与测试
 
+本地与 CI 共用 `mise.toml` 里的任务，无需建 `.venv`：
+
 ```bash
-ruff check devinfra tests
-ruff format --check devinfra tests
-basedpyright
-python3 -m unittest discover -s tests -v
-./scripts/smoke.sh   # 需本机 Docker 运行中；在临时目录用独立项目名与随机端口验证 redis/caddy/互斥/反向依赖/跨项目隔离，自动清理
+mise run check   # 一次跑齐 ruff check/format、basedpyright、单测、shellcheck、rumdl、.env.example/fixture 同步与 compose config
+mise run smoke   # 需 Docker 运行中：在临时目录用随机项目名与随机空闲端口验证真实生命周期，自动清理
 ```
 
-本地 `ruff` / `basedpyright` 可用 `uv tool` 常驻安装；仓库不建 venv、不放运行时依赖锁文件。CI 中固定使用
-`ruff==0.17.8` 与 `basedpyright==1.40.3`（升级工具版本时同步更新 CI 与本地工具）。
+也可以单独跑 `mise run test`、`mise run lint`、`mise run fixture-check` 等单项任务。工具版本不写入仓库：CI 通过
+`mise use -g shellcheck@latest rumdl@latest` 安装 shell/Markdown 检查工具，`ruff` 与 `basedpyright` 用
+`uvx` 运行并带 `UV_EXCLUDE_NEWER='7 days'` 冷静期；为保证该冷静期在配置了国内 PyPI 镜像的机器上也生效，
+这两个 `uvx` 任务显式使用官方 PyPI 索引（部分镜像的 simple 索引缺少上传时间字段，会导致 uv 过滤掉全部版本）。
+测试与脚本任务直接调用 `python3`，不触发 `uv run` 自动创建 `.venv` / `uv.lock`。
 
-CI 会校验 `docker compose --profile '*' config -q`（无 `.env` 下通过）、`.env.example` 同步、`bash -n`、
-固定版本的 ruff/basedpyright、全量单测，并用 `nginx -t`、`caddy validate`、`promtool check config` 校验三份服务配置后跑同一份 `./scripts/smoke.sh`。
+改了 `compose.yaml` 后运行 `python3 scripts/update_compose_fixture.py` 同步 fixture，提交前 `mise run fixture-check` 可检查是否漏更。
+
+CI 分三组任务：`quality` 跑上述 `mise run check`；`unit` 在 Python 3.11/3.12/3.13 矩阵跑 `mise run test`；`smoke` 用
+`nginx -t`、`caddy validate`、`promtool check config` 校验三份服务配置后跑 `mise run smoke`。
 
 中间件兼容性细节见 [docs/pitfalls.md](docs/pitfalls.md)；维护者实现约定见 [docs/implementation-notes.md](docs/implementation-notes.md)。

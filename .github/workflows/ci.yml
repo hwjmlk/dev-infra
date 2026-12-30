@@ -3,13 +3,37 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  quality:
+    name: 静态检查、类型、模板/fixture 与 Compose 门禁
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: jdx/mise-action@v5.8.0
+      # 工具版本不在仓库锁定；由 mise 安装最新 shellcheck/rumdl，ruff/basedpyright 经 uvx + 7 天冷静期解析
+      - name: Install shell and markdown linters via mise
+        run: mise use -g shellcheck@latest rumdl@latest
+      - name: Run shared mise quality tasks
+        run: mise run check
+      - name: Check repository has no unexpected file mutations
+        run: git diff --exit-code
+      - name: Bash syntax check for smoke script
+        run: bash -n scripts/smoke.sh
+
+  unit:
+    name: 单元测试（Python ${{ matrix.python-version }}）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -19,34 +43,19 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@v10.4.2
-      - name: Validate compose config and spec template sync
-        run: |
-          # 密钥为 ${VAR:-}，无 .env 时 config 必须成功
-          docker compose --profile '*' config -q
-          ./dev init --example
-          git diff --exit-code .env.example
-      - name: Shell syntax check
-        run: bash -n scripts/smoke.sh
-      - name: Lint
-        run: uvx --from ruff==0.17.8 ruff check devinfra tests
-      - name: Format check
-        run: uvx --from ruff==0.17.8 ruff format --check devinfra tests
-      - name: Type check (basedpyright)
-        run: uvx --from basedpyright==1.40.3 basedpyright
-      - name: Tests
-        run: python -m unittest discover -s tests -v
+      - uses: jdx/mise-action@v5.8.0
+      - name: Run unit tests via shared task
+        run: mise run test
 
   smoke:
-    # 真实容器冒烟：直接复用 ./scripts/smoke.sh（脚本内部使用随机端口与独立临时目录/项目名隔离）。
+    name: Docker 真实冒烟与三份服务配置校验
+    # fork PR 不触发（即使当前脚本不读仓库密钥，仍保持原有 CI 触发边界）
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7.1.0
-        with:
-          python-version: "3.12"
+      - uses: jdx/mise-action@v5.8.0
       - name: Validate service configs (nginx / caddy / prometheus)
         run: |
           set -euo pipefail
@@ -64,5 +73,5 @@ jobs:
           docker run --rm --entrypoint promtool \
             -v "$PWD/config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
             "$prom_img" check config /etc/prometheus/prometheus.yml
-      - name: Isolated end-to-end smoke
-        run: ./scripts/smoke.sh
+      - name: Isolated end-to-end smoke via shared task
+        run: mise run smoke

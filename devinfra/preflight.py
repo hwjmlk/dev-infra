@@ -629,7 +629,7 @@ def nacos_port_offset_issue(nacos_cfg: dict[str, Any] | None) -> Issue | None:
 
 
 def compose_version_ok(version: str | None) -> bool:
-    """要求 >= 2.24.0（2.x 分支）或 >= 3.0；兼容 3/4/5 主版本号。"""
+    """要求 Compose 版本 >= 2.24.0（元组比较天然兼容 3/4/5 等高主版本号）。"""
     m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", version or "")
     if not m:
         return False
