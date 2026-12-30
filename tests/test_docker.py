@@ -55,6 +55,46 @@ class DockerQueryFailureTest(unittest.TestCase):
             with self.assertRaises(DevError):
                 docker.published_ports()
 
+    def test_redact_ignores_trivially_short_secrets(self) -> None:
+        text = "端口 3306 被占用，第 1 行失败，真实密钥 SuperSensitivePass99 泄露"
+        out = docker.redact(text, ["1", "33", "SuperSensitivePass99"])
+        self.assertIn("端口 3306 被占用，第 1 行失败", out)
+        self.assertNotIn("SuperSensitivePass99", out)
+        self.assertIn("********", out)
+
+    def test_published_ports_reads_structured_inspect_host_ip_and_labels(self) -> None:
+        ps_ok = subprocess.CompletedProcess(["docker"], 0, "c1\nc2\n", "")
+        payload = [
+            {
+                "Name": "/mall-mysql-1",
+                "Config": {"Labels": {"com.docker.compose.project": "mall"}},
+                "NetworkSettings": {
+                    "Ports": {
+                        "3306/tcp": [{"HostIp": "192.168.1.20", "HostPort": "13306"}],
+                        "3306/udp": [{"HostIp": "0.0.0.0", "HostPort": "13307"}],
+                    }
+                },
+            },
+            {
+                "Name": "/standalone",
+                "Config": {"Labels": None},
+                "NetworkSettings": {"Ports": {"8080/tcp": [{"HostIp": "", "HostPort": "8080"}]}},
+            },
+        ]
+        import json
+
+        inspect_ok = subprocess.CompletedProcess(["docker"], 0, json.dumps(payload), "")
+        with patch.object(docker, "run", side_effect=[ps_ok, inspect_ok]) as m_run:
+            got = docker.published_ports()
+        self.assertEqual(
+            got,
+            [
+                docker.PublishedPort(13306, "192.168.1.20", "mall-mysql-1", "mall"),
+                docker.PublishedPort(8080, "0.0.0.0", "standalone", ""),
+            ],
+        )
+        self.assertEqual(m_run.call_args_list[1].args[0][:3], ["docker", "container", "inspect"])
+
 
 class PortListenersParseTest(unittest.TestCase):
     def test_parses_multi_bindings_ipv6_and_ignores_fd_lines(self) -> None:

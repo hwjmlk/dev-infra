@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from devinfra import preflight
+from devinfra import docker, preflight
 from devinfra.docker import UsageError
 from devinfra.envfile import SecretSpec, SlotSpec, Spec
 
@@ -116,9 +116,14 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(preflight.port_var_hints(raw, ["mysql"]), {("mysql", 3306): "MYSQL_PORT"})
 
     def test_check_ports_detects_external_and_project_conflicts(self) -> None:
-        bindings = [("mysql", 3306, "MYSQL_PORT"), ("redis", 6379, "REDIS_PORT")]
+        bindings = [
+            preflight.PortBinding("mysql", 3306, "127.0.0.1", "MYSQL_PORT"),
+            preflight.PortBinding("redis", 6379, "127.0.0.1", "REDIS_PORT"),
+        ]
         # 外部占用 3306，且排除其它外部占用端口避免建议值撞车
-        issues = preflight.check_ports(bindings, {3306: "进程 mysqld"}, {}, taken={13306})
+        issues = preflight.check_ports(
+            bindings, [(3306, "0.0.0.0", "进程 mysqld")], [], taken={3306, 13306}
+        )
         self.assertEqual(len(issues), 1)
         self.assertIn("mysqld", issues[0].message)
         self.assertIn("MYSQL_PORT=", issues[0].fix)
@@ -126,12 +131,40 @@ class RulesTest(unittest.TestCase):
 
         # 自己运行中占用同一端口不报冲突；其它项目内服务占用则报
         self.assertEqual(
-            preflight.check_ports([("mysql", 3306, "MYSQL_PORT")], {}, {3306: "mysql"}), []
+            preflight.check_ports([bindings[0]], [], [(3306, "127.0.0.1", "mysql")]),
+            [],
         )
-        owned_conflict = preflight.check_ports(
-            [("mysql", 3306, "MYSQL_PORT")], {}, {3306: "mysqld2"}
-        )
+        owned_conflict = preflight.check_ports([bindings[0]], [], [(3306, "127.0.0.1", "mysqld2")])
         self.assertEqual(len(owned_conflict), 1)
+
+    def test_sibling_target_free_port_is_never_suggested(self) -> None:
+        bindings = [
+            preflight.PortBinding("a", 3306, "127.0.0.1", "P_A"),
+            preflight.PortBinding("b", 13306, "127.0.0.1", "P_B"),
+        ]
+        issues = preflight.check_ports(
+            bindings, [(3306, "127.0.0.1", "外部进程")], [], taken={3306, 13306}
+        )
+        self.assertEqual(len(issues), 1)
+        self.assertIn("P_A=4306", issues[0].fix)
+
+    def test_port_conflict_respects_bind_ip_overlap(self) -> None:
+        # 同端口分别绑在回环与局域网 IP 上不冲突
+        disjoint = [
+            preflight.PortBinding("a", 8080, "127.0.0.1", "PA"),
+            preflight.PortBinding("b", 8080, "192.168.1.10", "PB"),
+        ]
+        self.assertEqual(preflight.check_ports(disjoint, [], []), [])
+        # 外部容器只绑在局域网 IP 上，不会误报占用回环端口
+        busy = preflight.external_busy_ports(
+            [disjoint[0]], None, [(8080, "192.168.1.10", "Docker 容器 lan-only")], [], set()
+        )
+        self.assertEqual(busy, [])
+        # 通配绑定仍与回环重叠
+        busy_wild = preflight.external_busy_ports(
+            [disjoint[0]], None, [(8080, "0.0.0.0", "Docker 容器 wildcard")], [], set()
+        )
+        self.assertEqual(len(busy_wild), 1)
 
     def test_check_memory_budget(self) -> None:
         gib = 1024**3
@@ -199,7 +232,11 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(unknown, ["MYSQL_PROT"])
 
     def test_fixed_port_conflict_has_specific_hint(self) -> None:
-        issues = preflight.check_ports([("rocketmq-broker", 10911, "")], {10911: "进程 foo"}, {})
+        issues = preflight.check_ports(
+            [preflight.PortBinding("rocketmq-broker", 10911, "127.0.0.1")],
+            [(10911, "0.0.0.0", "进程 foo")],
+            [],
+        )
         self.assertEqual(len(issues), 1)
         self.assertIn("固定映射", issues[0].fix)
 
@@ -208,27 +245,35 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(len(preflight.check_slot_members(slots, {"minio", "rustfs"})), 1)
         self.assertEqual(preflight.check_slot_members(slots, {"minio", "mimio"}), [])
 
-        # Docker 代理进程占用时优先显示具体容器归属；lsof 漏报时回退连接探测
-        busy = preflight.external_busy_ports(
-            {3306, 6379, 8080, 9090},
-            "127.0.0.1",
+        bindings = [
+            preflight.PortBinding(svc, port, "127.0.0.1")
+            for svc, port in (("mysql", 3306), ("redis", 6379), ("caddy", 8080), ("app", 9090))
+        ]
+        busy_list = preflight.external_busy_ports(
+            bindings,
             {
                 3306: [("*", "com.docker.backend", "100")],
                 6379: [("*", "java", "200")],
-                8080: [("192.168.1.20", "other-lan-app", "300")],  # 只绑局域网 IP，不占回环
-                # 9090 在 lsof 中缺记录，但连接探测可达 -> 仍判占用
+                8080: [("192.168.1.20", "other-lan-app", "300")],
             },
-            {3306: "Docker 容器 mall-mysql"},
-            {},
-            {9090},
+            [(3306, "0.0.0.0", "Docker 容器 mall-mysql")],
+            [],
+            {(9090, "127.0.0.1")},
         )
+        busy = {port: desc for port, _, desc in busy_list}
         self.assertEqual(busy[3306], "Docker 容器 mall-mysql")
         self.assertIn("java", busy[6379])
         self.assertNotIn(8080, busy)
         self.assertIn("连接探测可达", busy[9090])
 
-        # lsof 完全不可用时依然靠 connectable_ports 判占用
-        no_lsof = preflight.external_busy_ports({9090}, "127.0.0.1", None, {}, {}, {9090})
+        # lsof 完全不可用时依然靠连接探测集合判占用
+        no_lsof = preflight.external_busy_ports(
+            [preflight.PortBinding("app", 9090, "127.0.0.1")],
+            None,
+            [],
+            [],
+            {(9090, "127.0.0.1")},
+        )
         self.assertEqual(len(no_lsof), 1)
 
     def test_check_slots_strict_levels(self) -> None:
@@ -242,21 +287,77 @@ class RulesTest(unittest.TestCase):
 
     def test_project_owned_ports_requires_exact_project_name(self) -> None:
         published = [
-            (6379, "dev-infra-redis-1", "dev-infra"),
-            (6379, "dev-infra-redis-1", "dev-infra"),  # 同一端口 IPv4/IPv6 双条映射
-            (6380, "dev-infra-smoke-redis-1", "dev-infra-smoke"),
-            (6381, "mall-redis", "mall"),
+            docker.PublishedPort(6379, "127.0.0.1", "dev-infra-redis-1", "dev-infra"),
+            docker.PublishedPort(6379, "::", "dev-infra-redis-1", "dev-infra"),
+            docker.PublishedPort(6380, "0.0.0.0", "dev-infra-smoke-redis-1", "dev-infra-smoke"),
+            docker.PublishedPort(6381, "0.0.0.0", "mall-redis", "mall"),
         ]
         running = {"redis": {"state": "running", "name": "dev-infra-redis-1"}}
         # 前缀相同的 dev-infra-smoke 绝不能被当成 dev-infra 自身的端口
         self.assertEqual(
-            preflight.project_owned_ports(published, running, "dev-infra"), {6379: "redis"}
+            preflight.project_owned_ports(published, running, "dev-infra"),
+            [(6379, "127.0.0.1", "redis"), (6379, "::", "redis")],
         )
         self.assertEqual(
-            preflight.project_owned_ports(published, {}, "dev-infra"), {6379: "其他服务"}
+            preflight.project_owned_ports(published, {}, "dev-infra"),
+            [(6379, "127.0.0.1", "其他服务"), (6379, "::", "其他服务")],
         )
-        owners = preflight.docker_owner_map(published)
-        self.assertIn("dev-infra-smoke-redis-1", owners[6380])
+        owners = preflight.external_docker_owners(published, "dev-infra")
+        self.assertTrue(any("dev-infra-smoke-redis-1" in desc for _, _, desc in owners))
+        self.assertFalse(any("dev-infra-redis-1" in desc for _, _, desc in owners))
+
+    def test_service_secret_values_handles_renamed_keys_multiline_and_dollars(self) -> None:
+        cfg = {
+            "mongodb": {"environment": {"MONGO_INITDB_ROOT_PASSWORD": "line1\nFAKE_KEY=abc$$$end"}},
+            "rustfs": {"environment": {"RUSTFS_SECRET_KEY": "r$pass"}},
+        }
+        raw = {
+            "mongodb": {"environment": {"MONGO_INITDB_ROOT_PASSWORD": "${MONGO_ROOT_PASSWORD:-}"}},
+            "rustfs": {"environment": {"RUSTFS_SECRET_KEY": "${RUSTFS_ROOT_PASSWORD}"}},
+        }
+        got = preflight.service_secret_values(
+            cfg, raw, {"MONGO_ROOT_PASSWORD", "RUSTFS_ROOT_PASSWORD"}
+        )
+        self.assertEqual(
+            got,
+            {
+                "MONGO_ROOT_PASSWORD": "line1\nFAKE_KEY=abc$$end",
+                "RUSTFS_ROOT_PASSWORD": "r$pass",
+            },
+        )
+
+    def test_nacos_port_offset_reads_published_ports(self) -> None:
+        good = {
+            "ports": [
+                {"target": 8848, "published": "8848", "protocol": "tcp"},
+                {"target": 9848, "published": "9848", "protocol": "tcp"},
+            ]
+        }
+        self.assertIsNone(preflight.nacos_port_offset_issue(good))
+        bad = {
+            "ports": [
+                {"target": 8848, "published": "18848", "protocol": "tcp"},
+                {"target": 9848, "published": "9848", "protocol": "tcp"},
+            ]
+        }
+        issue = preflight.nacos_port_offset_issue(bad)
+        self.assertIsNotNone(issue)
+        assert issue is not None
+        self.assertIn("NACOS_GRPC_PORT=19848", issue.fix)
+
+    def test_compose_secret_refs_all_use_colon_dash_default(self) -> None:
+        import re
+
+        from devinfra.docker import COMPOSE_FILE
+        from devinfra.envfile import load_spec
+
+        secret_names = set(load_spec().secret_names)
+        refs = re.findall(
+            r"(?<!\$)\$\{([A-Z0-9_]+)([^}]*)\}", COMPOSE_FILE.read_text(encoding="utf-8")
+        )
+        secret_refs = [(name, tail) for name, tail in refs if name in secret_names]
+        self.assertTrue(secret_refs)
+        self.assertTrue(all(tail.startswith(":-") for _, tail in secret_refs), secret_refs)
 
     def test_check_hosts_loopback_infra_host_and_exposure(self) -> None:
         # INFRA_HOST 显式设为 127.0.0.1 且 BIND_ADDR 也是回环时完全自洽，不应误报 WARN
@@ -287,6 +388,10 @@ class RunChecksWiringTest(unittest.TestCase):
         auth_ok: bool | None = True,
         spec: Spec | None = None,
     ) -> list[preflight.Issue]:
+        env_values = {
+            "MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1",
+            "REDIS_PASSWORD": "z8W3nB6qP2vM9cX5",
+        }
         if spec is None:
             spec = Spec(
                 secrets={
@@ -298,22 +403,20 @@ class RunChecksWiringTest(unittest.TestCase):
         services = {
             "mysql": {
                 "image": "mysql:8.4.13",
-                "ports": [{"published": "3306", "target": 3306}],
+                "ports": [{"published": "3306", "target": 3306, "host_ip": "127.0.0.1"}],
                 "mem_limit": "1073741824",
+                "environment": {"MYSQL_ROOT_PASSWORD": env_values["MYSQL_ROOT_PASSWORD"]},
             },
             "redis": {
                 "image": "redis:8.2.13",
-                "ports": [{"published": "6379", "target": 6379}],
+                "ports": [{"published": "6379", "target": 6379, "host_ip": "127.0.0.1"}],
                 "mem_limit": "268435456",
+                "environment": {"REDIS_PASSWORD": env_values["REDIS_PASSWORD"]},
             },
         }
         raw_services = {
             "mysql": {"environment": {"MYSQL_ROOT_PASSWORD": "${MYSQL_ROOT_PASSWORD:-}"}},
             "redis": {"environment": {"REDIS_PASSWORD": "${REDIS_PASSWORD:-}"}},
-        }
-        env_values = {
-            "MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1",
-            "REDIS_PASSWORD": "z8W3nB6qP2vM9cX5",
         }
         defaults = {"BIND_ADDR": "127.0.0.1"}
         with tempfile.TemporaryDirectory() as td:
@@ -329,7 +432,9 @@ class RunChecksWiringTest(unittest.TestCase):
                 patch.dict("os.environ", {}, clear=True),
                 patch.multiple(
                     preflight.docker,
-                    compose_env=lambda: dict(env_values),
+                    compose_env=lambda: (_ for _ in ()).throw(
+                        AssertionError("run_checks 不应调用 compose_env()")
+                    ),
                     docker_mem_total=lambda: 8 * 1024**3,
                     compose_version=lambda: "2.29.7",
                     compose_config=lambda raw=False: {
@@ -339,7 +444,7 @@ class RunChecksWiringTest(unittest.TestCase):
                     image_volumes_batch=lambda refs: {},
                     published_ports=lambda: [],
                     port_listeners=lambda: listeners if listeners is not None else {},
-                    port_connectable=lambda port: False,
+                    port_connectable=lambda port, host="127.0.0.1": False,
                     project_name=lambda: "dev-infra",
                     mysql_auth_ok=lambda cname, pwd: auth_ok,
                     host_resolvable=lambda h: True,
@@ -401,8 +506,9 @@ class RunChecksWiringTest(unittest.TestCase):
         services = {
             "mysql": {
                 "image": "mysql:8.4.13",
-                "ports": [{"published": "3306", "target": 3306}],
+                "ports": [{"published": "3306", "target": 3306, "host_ip": "127.0.0.1"}],
                 "mem_limit": "1073741824",
+                "environment": {"MYSQL_ROOT_PASSWORD": "k9F2mQ7vL4xR8pT1"},
             }
         }
         raw_services = {
@@ -431,7 +537,7 @@ class RunChecksWiringTest(unittest.TestCase):
                     published_ports=boom if probe_name == "published_ports" else lambda: [],
                     image_volumes_batch=lambda refs: {},
                     port_listeners=lambda: {},
-                    port_connectable=lambda port: False,
+                    port_connectable=lambda port, host="127.0.0.1": False,
                     project_name=lambda: "dev-infra",
                 ),
             ):

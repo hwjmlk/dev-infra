@@ -261,7 +261,7 @@ def _cmd_env(ns: argparse.Namespace) -> int:
         if k in spec.secrets:
             disp = "********" if val else '""（未设置）'
         else:
-            disp = val if val != "" else '""'
+            disp = val.replace("\n", "\\n") if val != "" else '""'
         line = docker.redact(f"{k}={disp}", secret_values)
         print(line)
     return 0

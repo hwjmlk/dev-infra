@@ -8,7 +8,7 @@ import re
 import socket
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = ROOT / "compose.yaml"
@@ -18,8 +18,6 @@ EXAMPLE_PATH = ROOT / ".env.example"
 # 只读 config 的降级 host：避免 .env 误填 BIND_ADDR=localhost 时连体检报告都出不来。
 # 绝不用于 up/stop/exec 等真实变更命令（非幂等命令绝不自动重试）。
 SAFE_HOST_OVERRIDES = {"BIND_ADDR": "127.0.0.1", "ROCKETMQ_HOST": "host.docker.internal"}
-
-_PORT_MAP_RE = re.compile(r":(\d+)->(\d+)/tcp")
 PROJECT_NAME_RE = re.compile(r'^name\s*:\s*["\']?([A-Za-z0-9_.-]+)["\']?\s*(?:#.*)?$', re.M)
 
 # 单次 CLI 调用内的只读配置缓存（CLI 生命周期极短，init 写 .env 后会主动清理）
@@ -147,7 +145,11 @@ def compose_config(*, raw: bool = False) -> dict[str, Any]:
 
 
 def compose_env() -> dict[str, str]:
-    """`docker compose config --environment` 插值后的有效环境变量（含 .env 与进程环境）。"""
+    """`docker compose config --environment` 插值环境（供 ./dev env 展示）。
+
+    Compose 对多行值输出未加引号的物理换行，纯文本格式本身无法无损区分续行与新键；
+    预检密钥与 MySQL 验密不调用本函数，而是读取 compose JSON 中的服务 environment。
+    """
     proc = _run_read(compose_base(["*"]) + ["config", "--environment"], timeout=30)
     if proc.returncode != 0:
         raise DevError(f"无法读取 compose 环境变量：{proc.stderr.strip()}")
@@ -197,26 +199,59 @@ def docker_mem_total() -> int | None:
         return None
 
 
-def published_ports() -> list[tuple[int, str, str]]:
-    """运行中容器已发布的端口映射：(宿主端口, 容器名, compose 项目标签)。"""
-    proc = run(
-        [
-            "docker",
-            "ps",
-            "--format",
-            '{{.Ports}}\t{{.Names}}\t{{.Label "com.docker.compose.project"}}',
-        ],
-        timeout=15,
-    )
-    out: list[tuple[int, str, str]] = []
+class PublishedPort(NamedTuple):
+    port: int
+    bind_ip: str
+    name: str
+    project: str
+
+
+def published_ports() -> list[PublishedPort]:
+    """运行中容器已发布的 TCP 端口映射（取自结构化 inspect，保留 HostIp 与项目标签）。
+
+    查询失败抛 DevError，不返回空列表冒充“无端口占用”。
+    """
+    ids_proc = run(["docker", "ps", "-q"], timeout=15)
+    if ids_proc.returncode != 0:
+        detail = ids_proc.stderr.strip() or ids_proc.stdout.strip()
+        raise DevError(f"docker ps 读取端口映射失败：{detail}")
+    ids = [line.strip() for line in ids_proc.stdout.splitlines() if line.strip()]
+    if not ids:
+        return []
+
+    proc = run(["docker", "container", "inspect", *ids], timeout=20)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()
-        raise DevError(f"docker ps 读取端口映射失败：{detail}")
-    for line in proc.stdout.splitlines():
-        ports_str, _, rest = line.partition("\t")
-        name, _, project = rest.partition("\t")
-        for m in _PORT_MAP_RE.finditer(ports_str):
-            out.append((int(m.group(1)), name, project))
+        raise DevError(f"docker inspect 读取端口映射失败：{detail}")
+    try:
+        items = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise DevError(f"docker inspect 输出不是合法 JSON：{exc}") from None
+    if not isinstance(items, list):
+        raise DevError("docker inspect 输出不是容器数组")
+
+    out: list[PublishedPort] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        labels = (item.get("Config") or {}).get("Labels") or {}
+        project = (
+            str(labels.get("com.docker.compose.project") or "") if isinstance(labels, dict) else ""
+        )
+        name = str(item.get("Name") or "").lstrip("/")
+        ports_map = (item.get("NetworkSettings") or {}).get("Ports") or {}
+        if not isinstance(ports_map, dict):
+            continue
+        for cport, bindings in ports_map.items():
+            if str(cport).rsplit("/", 1)[-1] != "tcp" or not isinstance(bindings, list):
+                continue
+            for b in bindings:
+                if not isinstance(b, dict):
+                    continue
+                host_port = str(b.get("HostPort") or "")
+                if host_port.isdigit() and 0 < int(host_port) <= 65535:
+                    bind_ip = str(b.get("HostIp") or "0.0.0.0") or "0.0.0.0"
+                    out.append(PublishedPort(int(host_port), bind_ip, name, project))
     return out
 
 
@@ -276,10 +311,12 @@ def port_listeners() -> dict[int, list[tuple[str, str, str]]] | None:
     return listeners
 
 
-def port_connectable(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.2)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+def port_connectable(port: int, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
 
 
 def host_resolvable(host: str) -> bool:
@@ -371,8 +408,11 @@ def mysql_auth_ok(container_name: str, password: str) -> bool | None:
 
 
 def redact(text: str, secrets: list[str]) -> str:
-    """把错误输出里出现的密钥原文替换为 ********。"""
+    """把错误输出里出现的密钥原文替换为 ********。
+
+    只替换长度 >= 8 的值：短弱口令（如 1、33）若做全局子串替换会把端口和行号打花。
+    """
     out = text
-    for val in sorted((v for v in secrets if v), key=len, reverse=True):
+    for val in sorted((v for v in secrets if v and len(v) >= 8), key=len, reverse=True):
         out = out.replace(val, "********")
     return out

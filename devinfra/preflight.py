@@ -10,7 +10,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import docker
 from .docker import DOTENV_PATH, EXAMPLE_PATH, DevError
@@ -25,13 +25,21 @@ from .envfile import (
 )
 
 MEMORY_RATIO = 0.9
-# compose_env 依赖 `docker compose config --environment`，该子命令自 Compose 2.24.0 引入
+# ./dev env 展示的 `docker compose config --environment` 自 Compose 2.24.0 引入
 MIN_COMPOSE_VERSION = (2, 24, 0)
 # 仍占用宿主机端口与内存、不能视为已释放的容器状态
 ACTIVE_STATES = frozenset({"running", "restarting", "paused"})
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _VAR_REF_RE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)")
+_PURE_ENV_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$")
 _PORT_VAR_RE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*):-\d+\}:(\d+)")
+
+
+class PortBinding(NamedTuple):
+    service: str
+    port: int
+    bind_ip: str
+    var: str = ""
 
 
 @dataclass(frozen=True)
@@ -328,53 +336,77 @@ def suggest_port(base: int, unavailable: set[int]) -> int | None:
     return None
 
 
+def bind_ips_overlap(a: str, b: str) -> bool:
+    """两个绑定 IP 是否重叠：通配地址覆盖一切，具体 IP 只在相同时冲突。"""
+    left = (a or "0.0.0.0").strip("[]")
+    right = (b or "0.0.0.0").strip("[]")
+    wildcards = {"*", "0.0.0.0", "::"}
+    if left in wildcards or right in wildcards:
+        return True
+    return left == right
+
+
 def check_ports(
-    bindings: list[tuple[str, int, str]],
-    busy: dict[int, str],
-    owned: dict[int, str],
+    bindings: list[PortBinding],
+    busy: list[tuple[int, str, str]],
+    owned: list[tuple[int, str, str]],
     taken: set[int] | None = None,
 ) -> list[Issue]:
-    """bindings: (服务名, 宿主端口, 端口变量名)；busy: 外部占用；owned: 本项目运行中端口归属。"""
+    """检查端口冲突。busy / owned 元素均为 (宿主端口, 绑定 IP, 描述或服务名)。"""
     out: list[Issue] = []
-    by_port: dict[int, list[str]] = {}
-    for svc, port, _ in bindings:
-        by_port.setdefault(port, []).append(svc)
-    for port, svcs in sorted(by_port.items()):
-        if len(set(svcs)) > 1:
+    pair_seen: set[tuple[int, str, str]] = set()
+    for i, a in enumerate(bindings):
+        for b in bindings[i + 1 :]:
+            if a.service == b.service or a.port != b.port:
+                continue
+            if not bind_ips_overlap(a.bind_ip, b.bind_ip):
+                continue
+            first, second = sorted((a.service, b.service))
+            pair = (a.port, first, second)
+            if pair in pair_seen:
+                continue
+            pair_seen.add(pair)
             out.append(
                 Issue(
                     "FAIL",
-                    f"宿主机端口 {port} 被多个目标服务同时映射：{', '.join(sorted(set(svcs)))}",
+                    f"宿主机端口 {pair[0]} 被多个目标服务同时映射：{', '.join(pair[1:])}",
                     "在 .env 中为它们设置不同的 *_PORT 变量",
                 )
             )
-    reported: set[tuple[str, int]] = set()
-    for svc, port, var in bindings:
-        if (svc, port) in reported:
+    reported: set[tuple[str, int, str]] = set()
+    default_taken = {b.port for b in bindings} | {p for p, _, _ in busy} | {p for p, _, _ in owned}
+    unavailable = taken if taken is not None else default_taken
+    for b in bindings:
+        if (b.service, b.port, b.bind_ip) in reported:
             continue
-        reported.add((svc, port))
-        owner = owned.get(port)
-        if owner is not None:
-            if owner != svc:
+        reported.add((b.service, b.port, b.bind_ip))
+        owners = sorted(
+            {name for op, oip, name in owned if op == b.port and bind_ips_overlap(oip, b.bind_ip)}
+        )
+        if owners:
+            others = [name for name in owners if name != b.service]
+            if others:
                 out.append(
                     Issue(
                         "FAIL",
-                        f"宿主机端口 {port}（{svc}）已被本项目运行中的服务 {owner} 占用",
-                        f"在 .env 中修改 {var or '对应端口变量'} 后重试",
+                        f"宿主机端口 {b.port}（{b.service}）已被本项目运行中的服务 {', '.join(others)} 占用",
+                        f"在 .env 中修改 {b.var or '对应端口变量'} 后重试",
                     )
                 )
             continue
-        desc = busy.get(port)
-        if desc is None:
+        descs = [
+            desc for bp, bip, desc in busy if bp == b.port and bind_ips_overlap(bip, b.bind_ip)
+        ]
+        if not descs:
             continue
-        cand = suggest_port(port, taken if taken is not None else (set(busy) | set(owned)))
-        if var and cand:
-            fix = f"在 .env 中设置 {var}={cand}"
-        elif var:
-            fix = f"更换 {var} 或停止占用进程"
+        cand = suggest_port(b.port, unavailable)
+        if b.var and cand:
+            fix = f"在 .env 中设置 {b.var}={cand}"
+        elif b.var:
+            fix = f"更换 {b.var} 或停止占用进程"
         else:
             fix = "该端口在 compose.yaml 中是固定映射，需停止占用进程或修改 compose.yaml"
-        out.append(Issue("FAIL", f"端口 {port}（服务 {svc}）已被 {desc} 占用", fix))
+        out.append(Issue("FAIL", f"端口 {b.port}（服务 {b.service}）已被 {descs[0]} 占用", fix))
     return out
 
 
@@ -460,7 +492,7 @@ def host_settings(
 ) -> tuple[str, str, str]:
     """BIND_ADDR / INFRA_HOST / ROCKETMQ_HOST 的有效原始值（对齐 ${VAR:-default} 非空语义）。
 
-    必须读原始值而不是 compose_env() 的回退结果，否则 .env 里写错的 BIND_ADDR=localhost
+    必须读原始值而不是只读降级结果，否则 .env 里写错的 BIND_ADDR=localhost
     会被只读降级值掩盖，导致预检放行后由 Compose 抛晦涩错误。
     """
 
@@ -470,80 +502,124 @@ def host_settings(
     return pick("BIND_ADDR"), pick("INFRA_HOST"), pick("ROCKETMQ_HOST")
 
 
-def docker_owner_map(published: list[tuple[int, str, str]]) -> dict[int, str]:
-    """宿主机端口 -> 占用它的 Docker 容器描述（用于外部占用提示）。"""
-    owners: dict[int, str] = {}
-    for port, cname, proj in published:
-        desc = f"Docker 容器 {cname}" + (f"（项目 {proj}）" if proj else "")
-        owners.setdefault(port, desc)
-    return owners
+def external_docker_owners(
+    published: list[docker.PublishedPort], project: str
+) -> list[tuple[int, str, str]]:
+    """其它 Docker 项目/非 compose 容器占用的端口：(宿主端口, 绑定 IP, 描述)。"""
+    out: list[tuple[int, str, str]] = []
+    for p in published:
+        if p.project == project:
+            continue
+        desc = f"Docker 容器 {p.name}" + (f"（项目 {p.project}）" if p.project else "")
+        out.append((p.port, p.bind_ip, desc))
+    return out
 
 
 def project_owned_ports(
-    published: list[tuple[int, str, str]],
+    published: list[docker.PublishedPort],
     running_map: dict[str, dict[str, str]],
     project: str,
-) -> dict[int, str]:
-    """精确识别本项目运行中容器占用的端口 -> 服务名。
+) -> list[tuple[int, str, str]]:
+    """本项目运行中容器占用的端口 -> (宿主端口, 绑定 IP, 服务名)。
 
     项目名必须完全相等（不能用子串包含），否则 dev-infra-smoke 等前缀相同的项目会被误判为本项目，
     导致真实的外部端口冲突被跳过。
     """
     names = {info["name"]: svc for svc, info in running_map.items()}
-    owned: dict[int, str] = {}
-    for port, cname, proj in published:
-        if proj == project:
-            owned[port] = names.get(cname, "其他服务")
+    owned: list[tuple[int, str, str]] = []
+    for p in published:
+        if p.project == project:
+            owned.append((p.port, p.bind_ip, names.get(p.name, "其他服务")))
     return owned
 
 
-def _listener_covers_bind(listener_ip: str, bind_addr: str) -> bool:
-    """监听绑定 IP 是否与目标 bind_addr（IPv4）重叠：通配地址覆盖一切，具体 IP 只在绑定同地址时冲突。"""
-    ip = listener_ip.strip("[]")
-    if ip in ("*", "0.0.0.0", "::"):
-        return True
-    target = bind_addr or "0.0.0.0"
-    if target == "0.0.0.0":
-        return True
-    return ip == target
-
-
 def external_busy_ports(
-    candidate_ports: set[int],
-    bind_addr: str,
+    bindings: list[PortBinding],
     listeners: dict[int, list[tuple[str, str, str]]] | None,
-    docker_owners: dict[int, str],
-    owned: dict[int, str],
-    connectable_ports: set[int],
-) -> dict[int, str]:
-    """纯函数：在给定候选端口中筛出与 bind_addr 冲突的外部占用端口（本项目自身端口除外）。
+    docker_owners: list[tuple[int, str, str]],
+    owned: list[tuple[int, str, str]],
+    connectable: set[tuple[int, str]],
+) -> list[tuple[int, str, str]]:
+    """纯函数：筛出与目标绑定重叠的外部端口占用 (port, bind_ip, 描述)，本项目自身端口除外。
 
-    connectable_ports 由调用方用 TCP 连接探测预计算并传入：即使 lsof 因权限漏报某些进程，
-    只要 127.0.0.1 能连上该端口依然判为占用。
+    docker_owners、owned、connectable 和 listeners 全部按绑定 IP 重叠过滤，不再用端口号无条件判忙。
+    connectable 为 (port, bind_ip) 集合，由调用方对目标绑定地址做 TCP 探测预计算。
     """
-    busy: dict[int, str] = {}
-    for port in sorted(candidate_ports):
-        if port in owned:
+    busy: dict[tuple[int, str], str] = {}
+    for b in sorted(set(bindings)):
+        if any(op == b.port and bind_ips_overlap(oip, b.bind_ip) for op, oip, _ in owned):
             continue
-        desc = ""
-        if listeners is not None:
-            for lip, cmd, pid in listeners.get(port, []):
-                if not _listener_covers_bind(lip, bind_addr):
-                    continue
-                desc = f"进程 {cmd}（pid {pid}）"
-                if (
-                    any(h in cmd.lower() for h in ("com.docke", "docker", "vpnkit", "kiri"))
-                    and port in docker_owners
-                ):
-                    desc = docker_owners[port]
-                break
-        if not desc and port in docker_owners:
-            desc = docker_owners[port]
-        if not desc and port in connectable_ports:
+        desc = next(
+            (
+                d
+                for op, oip, d in docker_owners
+                if op == b.port and bind_ips_overlap(oip, b.bind_ip)
+            ),
+            "",
+        )
+        if not desc and listeners is not None:
+            for lip, cmd, pid in listeners.get(b.port, []):
+                if bind_ips_overlap(lip, b.bind_ip):
+                    desc = f"进程 {cmd}（pid {pid}）"
+                    break
+        if not desc and (b.port, b.bind_ip) in connectable:
             desc = "本机监听进程（连接探测可达）"
         if desc:
-            busy[port] = desc
-    return busy
+            busy.setdefault((b.port, b.bind_ip), desc)
+    return [(port, bip, desc) for (port, bip), desc in sorted(busy.items())]
+
+
+def service_secret_values(
+    services_cfg: dict[str, Any],
+    raw_services: dict[str, Any],
+    secret_names: set[str],
+) -> dict[str, str]:
+    """从 Compose 服务 environment 结构化提取插值后的密钥值（支持源变量名与容器键名不同）。
+
+    Compose JSON 把值里的 `$` 逐字转义为 `$$`，还原 `.replace("$$", "$")` 即得容器实际拿到的值，
+    且 JSON 原生支持换行、引号等特殊字符，不会像按行拆 `config --environment` 那样截断或伪造键。
+    """
+    wanted = set(secret_names)
+    found: dict[str, str] = {}
+    for svc_name in sorted(services_cfg):
+        raw_env = (raw_services.get(svc_name) or {}).get("environment") or {}
+        cfg_env = (services_cfg.get(svc_name) or {}).get("environment") or {}
+        if not isinstance(raw_env, dict) or not isinstance(cfg_env, dict):
+            continue
+        for key, expr in raw_env.items():
+            if not isinstance(expr, str):
+                continue
+            m = _PURE_ENV_REF_RE.match(expr.strip())
+            if not m or m.group(1) not in wanted:
+                continue
+            val = cfg_env.get(key)
+            if isinstance(val, str) and val:
+                found.setdefault(m.group(1), val.replace("$$", "$"))
+    return found
+
+
+def nacos_port_offset_issue(nacos_cfg: dict[str, Any] | None) -> Issue | None:
+    """按实际发布的宿主机端口检查 Nacos HTTP(8848) 与 gRPC(9848) 的 +1000 默认偏移。"""
+    if not nacos_cfg:
+        return None
+    published: dict[int, int] = {}
+    for p in nacos_cfg.get("ports") or []:
+        if not isinstance(p, dict) or p.get("protocol", "tcp") != "tcp":
+            continue
+        target = p.get("target")
+        pub = str(p.get("published") or "")
+        if isinstance(target, int) and target in (8848, 9848) and pub.isdigit() and int(pub) > 0:
+            published[target] = int(pub)
+    if 8848 not in published or 9848 not in published:
+        return None
+    hp, gp = published[8848], published[9848]
+    if gp == hp + 1000:
+        return None
+    return Issue(
+        "WARN",
+        f"Nacos 端口 {hp} 与 gRPC 端口 {gp} 不满足 +1000 默认约定",
+        f"若未特意自定义，建议在 .env 设置 NACOS_GRPC_PORT={hp + 1000}",
+    )
 
 
 def compose_version_ok(version: str | None) -> bool:
@@ -614,12 +690,11 @@ def run_checks(
         issues.append(Issue("FAIL", "无法连接 Docker daemon", "启动 Docker Desktop / Kiri 后重试"))
         return issues
 
-    # 3. 读取 compose 配置与插值环境（任一失败即短路，避免用空 defaults/values 误判变量与密钥）
+    # 3. 读取 compose 配置（任一失败即短路，避免用空 defaults 误判变量与密钥）
     try:
         cfg = docker.compose_config()["services"]
         raw = docker.compose_config(raw=True)["services"]
         defaults = compose_var_defaults()
-        values = docker.compose_env()
     except DevError as exc:
         issues.append(
             Issue(
@@ -674,9 +749,13 @@ def run_checks(
         s for s, info in running_map.items() if info["state"] in ACTIVE_STATES and s in cfg
     }
 
-    # 5. 密钥
+    # 5. 密钥（优先取服务 environment 中已插值的结构化值；仅当某密钥未被纯引用映射时才回退原始值）
+    secret_values = service_secret_values(cfg, raw, set(spec.secret_names))
+    for name in spec.secret_names:
+        if not secret_values.get(name):
+            secret_values[name] = os.environ.get(name) or dotenv.get(name) or ""
     secret_names = required_secrets_for(raw, scope, spec) if strict else list(spec.secret_names)
-    issues += check_secrets(values, spec.secrets, secret_names)
+    issues += check_secrets(secret_values, spec.secrets, secret_names)
 
     # 6. 互斥槽位（先校验槽位成员引用有效，再查成员冲突）
     issues += check_slot_members(spec.slots, set(cfg))
@@ -696,13 +775,21 @@ def run_checks(
         # doctor 只检查活跃容器的端口冲突（未启动的可选 profile 服务端口被本机其它进程占用属正常）
         check_svcs = scope if strict else sorted(active_names)
         hints = port_var_hints(raw, check_svcs)
-        bindings: list[tuple[str, int, str]] = []
+        bindings: list[PortBinding] = []
         for s in check_svcs:
             for p in cfg[s].get("ports") or []:
+                if p.get("protocol", "tcp") != "tcp":
+                    continue
                 pub = str(p.get("published") or "")
-                target = int(p.get("target", 0))
-                if pub.isdigit() and int(pub) > 0 and target > 0:
-                    bindings.append((s, int(pub), hints.get((s, target), "")))
+                target = p.get("target")
+                target_port = (
+                    target
+                    if isinstance(target, int)
+                    else (int(target) if str(target).isdigit() else 0)
+                )
+                bip = str(p.get("host_ip") or bind_addr or "0.0.0.0")
+                if pub.isdigit() and int(pub) > 0 and target_port > 0:
+                    bindings.append(PortBinding(s, int(pub), bip, hints.get((s, target_port), "")))
 
         try:
             published = docker.published_ports()
@@ -715,18 +802,23 @@ def run_checks(
                 )
             )
         else:
-            docker_owners = docker_owner_map(published)
-            owned = project_owned_ports(published, running_map, docker.project_name())
-
+            project = docker.project_name()
+            docker_owners = external_docker_owners(published, project)
+            owned = project_owned_ports(published, running_map, project)
             listeners = docker.port_listeners()
-            candidate_ports = {b[1] for b in bindings}
-            connectable_ports = {
-                p for p in candidate_ports if p not in owned and docker.port_connectable(p)
-            }
-            busy = external_busy_ports(
-                candidate_ports, bind_addr, listeners, docker_owners, owned, connectable_ports
+            connectable: set[tuple[int, str]] = set()
+            for b in bindings:
+                if any(op == b.port and bind_ips_overlap(oip, b.bind_ip) for op, oip, _ in owned):
+                    continue
+                host = b.bind_ip.strip("[]")
+                probe_host = "127.0.0.1" if host in ("", "*", "0.0.0.0", "::") else host
+                if docker.port_connectable(b.port, probe_host):
+                    connectable.add((b.port, b.bind_ip))
+            busy = external_busy_ports(bindings, listeners, docker_owners, owned, connectable)
+            # 把本次目标服务的空闲候选端口也计入 unavailable，防止给 A 的建议端口撞上 B 的目标端口
+            all_taken = (
+                set(listeners or {}) | {p.port for p in published} | {b.port for b in bindings}
             )
-            all_taken = set(listeners or {}) | set(docker_owners) | set(owned) | connectable_ports
             issues += check_ports(bindings, busy, owned, taken=all_taken)
 
         budget_svcs = (active_names | set(scope)) if strict else active_names
@@ -736,27 +828,16 @@ def run_checks(
     # 9. Nacos 端口偏移提示（不注入派生环境变量，避免污染 compose config-hash）
     nacos_check = (not strict) or ("nacos" in (targets or []))
     if nacos_check:
-        try:
-            hp, gp = (
-                int(values.get("NACOS_PORT") or "8848"),
-                int(values.get("NACOS_GRPC_PORT") or "9848"),
-            )
-            if gp != hp + 1000:
-                issues.append(
-                    Issue(
-                        "WARN",
-                        f"Nacos 端口 {hp} 与 gRPC 端口 {gp} 不满足 +1000 默认约定",
-                        f"若未特意自定义，建议在 .env 设置 NACOS_GRPC_PORT={hp + 1000}",
-                    )
-                )
-        except ValueError:
-            pass
+        nacos_issue = nacos_port_offset_issue(cfg.get("nacos"))
+        if nacos_issue:
+            issues.append(nacos_issue)
 
     # 10. doctor 附加：MySQL 实际凭据一致性、RocketMQ 广播地址可解析性
     if not strict:
-        if "mysql" in active_names and values.get("MYSQL_ROOT_PASSWORD"):
+        mysql_pw = secret_values.get("MYSQL_ROOT_PASSWORD", "")
+        if "mysql" in active_names and mysql_pw:
             cname = running_map["mysql"]["name"]
-            ok = docker.mysql_auth_ok(cname, values["MYSQL_ROOT_PASSWORD"])
+            ok = docker.mysql_auth_ok(cname, mysql_pw)
             if ok is False:
                 issues.append(
                     Issue(

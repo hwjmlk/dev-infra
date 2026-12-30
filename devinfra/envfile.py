@@ -172,7 +172,7 @@ def weak_secret_reason(value: str, spec: SecretSpec) -> str | None:
     if is_placeholder_secret(value, spec):
         return "仍是模板占位符"
     if low in KNOWN_DEFAULTS:
-        return f"是公知默认值 {value!r}"
+        return "是公知默认口令"
     if len(value) < spec.min_length:
         return f"长度不足 {spec.min_length} 位"
     if value.isdigit():
